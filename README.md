@@ -9,6 +9,13 @@ Docker image.
 | [`todo/`](todo/README.md) | A todo list: a Go API with Postgres and Redis. It is the app the Kedgr [user guide](https://github.com/fredimachado/kedgr/blob/main/docs/user-guide.md) deploys. Run it locally with Docker Compose, deploy it with Kedgr, ship new versions from GitHub Actions. |
 | [`todo-dotnet/`](todo-dotnet/README.md) | The same todo list as an Aspire-first ASP.NET Core API with Postgres, Redis, and a React SPA. Run it locally with Aspire; publish one directory that serves the API and static site. Deploy it with Kedgr through `aspire deploy`. |
 
+## Servers and firewall
+
+`kedgr setup` leaves the firewall to you.
+[`cluster-firewall.md`](cluster-firewall.md) shows the settings a cluster of
+two servers needs, written as an inventory for
+[harden-linux](https://github.com/fredimachado/harden-linux).
+
 ## How the repository is built and released
 
 - `.github/workflows/ci.yml` runs on every push and pull request: `gofmt`,
