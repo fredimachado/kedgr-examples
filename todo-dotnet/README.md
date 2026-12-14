@@ -54,7 +54,7 @@ via `GET /health`.
 | Request | What it does |
 | --- | --- |
 | `GET /` | The React page (Vite in Aspire; Kestrel `wwwroot` after publish). On the published Kestrel endpoint, a configured replica adds `X-Served-By` (Aspire's Vite server does not). |
-| `GET /health` | `200 {"status":"ok"}` when Postgres and Redis both answer within 2 seconds, else `503` with the failed dependency names. |
+| `GET /health` | `200 {"status":"ok"}` when Postgres and Redis both answer within 2 seconds; `200 {"status":"degraded","failed":["redis"]}` when only Redis fails (cache is optional); `503 {"status":"unavailable","failed":[...]}` when Postgres fails. |
 | `GET /version` | Build version, commit, and optional replica. |
 | `GET /api/todos` | The list from Redis key `todo:list` (60s TTL) or Postgres on a miss. `X-Cache` is `hit` or `miss`. |
 | `POST /api/todos` | `{"title":"..."}` creates a todo. Title length is 1–200 Unicode scalars after trim. |

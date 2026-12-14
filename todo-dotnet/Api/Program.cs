@@ -135,7 +135,7 @@ app.MapGet("/health", async (IServiceProvider sp, CancellationToken ct) =>
 {
     var probes = new DependencyProbe[]
     {
-        new("postgres", async token =>
+        new("postgres", Required: true, async token =>
         {
             // Own a scope/context through query completion so request disposal cannot cut it short.
             await using var scope = sp.CreateAsyncScope();
@@ -143,7 +143,7 @@ app.MapGet("/health", async (IServiceProvider sp, CancellationToken ct) =>
                 ?? throw new InvalidOperationException("postgres is not configured");
             await db.Database.ExecuteSqlRawAsync("SELECT 1", token);
         }),
-        new("redis", async token =>
+        new("redis", Required: false, async token =>
         {
             // Shared app multiplexer; WaitAsync(token) applies the health deadline to the wait.
             var appRedis = sp.GetRequiredService<AppRedis>();
@@ -160,15 +160,17 @@ app.MapGet("/health", async (IServiceProvider sp, CancellationToken ct) =>
     };
 
     var failed = await DependencyHealth.FailedDependenciesAsync(probes, TimeProvider.System, ct);
-    if (failed.Length == 0)
+    return DependencyHealth.Classify(probes, failed) switch
     {
-        return Results.Json(new HealthOkResponse("ok"), AppJson.Options);
-    }
-
-    return Results.Json(
-        new HealthUnavailableResponse("unavailable", failed),
-        AppJson.Options,
-        statusCode: StatusCodes.Status503ServiceUnavailable);
+        HealthState.Ok => Results.Json(new HealthOkResponse("ok"), AppJson.Options),
+        HealthState.Degraded => Results.Json(
+            new HealthFailedResponse("degraded", failed),
+            AppJson.Options),
+        _ => Results.Json(
+            new HealthFailedResponse("unavailable", failed),
+            AppJson.Options,
+            statusCode: StatusCodes.Status503ServiceUnavailable),
+    };
 });
 
 app.MapFallback(() => JsonError.Write(StatusCodes.Status404NotFound, "not found"));
@@ -215,6 +217,6 @@ file sealed class CachedListResult(byte[] bytes, bool cacheHit) : IResult
 }
 
 file sealed record HealthOkResponse(string Status);
-file sealed record HealthUnavailableResponse(string Status, string[] Failed);
+file sealed record HealthFailedResponse(string Status, string[] Failed);
 
 public partial class Program;

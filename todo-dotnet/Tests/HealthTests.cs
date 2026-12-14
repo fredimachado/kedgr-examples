@@ -100,8 +100,8 @@ public sealed class HealthTests
 
         var probes = new DependencyProbe[]
         {
-            new("postgres", HangAsync),
-            new("redis", HangAsync),
+            new("postgres", Required: true, HangAsync),
+            new("redis", Required: false, HangAsync),
         };
 
         var healthTask = DependencyHealth.FailedDependenciesAsync(probes, clock, CancellationToken.None);
@@ -152,8 +152,8 @@ public sealed class HealthTests
 
         probes =
         [
-            new("postgres", OkThenSignalAsync),
-            new("redis", HangRedisAsync),
+            new("postgres", Required: true, OkThenSignalAsync),
+            new("redis", Required: false, HangRedisAsync),
         ];
 
         try
@@ -214,8 +214,8 @@ public sealed class HealthTests
 
         var probes = new DependencyProbe[]
         {
-            new("postgres", PostgresBlocksSynchronouslyBeforeAwait),
-            new("redis", RedisSignalsThenHangsAsync),
+            new("postgres", Required: true, PostgresBlocksSynchronouslyBeforeAwait),
+            new("redis", Required: false, RedisSignalsThenHangsAsync),
         };
 
         // Run on a worker so an inline/sequential probe loop cannot block this test thread.
@@ -258,8 +258,8 @@ public sealed class HealthTests
 
         var probes = new DependencyProbe[]
         {
-            new("postgres", AdvancePastDeadlineThenSucceedAsync),
-            new("redis", RedisOkFirstAsync),
+            new("postgres", Required: true, AdvancePastDeadlineThenSucceedAsync),
+            new("redis", Required: false, RedisOkFirstAsync),
         };
 
         var failed = await DependencyHealth.FailedDependenciesAsync(
@@ -301,8 +301,8 @@ public sealed class HealthTests
 
         var probes = new DependencyProbe[]
         {
-            new("postgres", LateSuccessAfterClockPastDeadlineAsync),
-            new("redis", RedisOkFirstAsync),
+            new("postgres", Required: true, LateSuccessAfterClockPastDeadlineAsync),
+            new("redis", Required: false, RedisOkFirstAsync),
         };
 
         var healthTask = DependencyHealth.FailedDependenciesAsync(
@@ -393,8 +393,13 @@ public sealed class HealthTests
             Assert.True(
                 sw.Elapsed < TimeSpan.FromSeconds(5),
                 $"cold Redis connect starved the health deadline: {sw.Elapsed}");
-            Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
-            AssertFailed(await response.Content.ReadAsStringAsync(), "redis");
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            using var doc = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync());
+            Assert.Equal("degraded", doc.RootElement.GetProperty("status").GetString());
+            var failed = doc.RootElement.GetProperty("failed").EnumerateArray()
+                .Select(e => e.GetString())
+                .ToArray();
+            Assert.Equal(new[] { "redis" }, failed);
         }
         finally
         {
@@ -454,8 +459,8 @@ public sealed class HealthTests
 
         var probes = new DependencyProbe[]
         {
-            new("postgres", HangWithHeldCancelAsync),
-            new("redis", static _ => Task.CompletedTask),
+            new("postgres", Required: true, HangWithHeldCancelAsync),
+            new("redis", Required: false, static _ => Task.CompletedTask),
         };
 
         try
@@ -490,6 +495,22 @@ public sealed class HealthTests
                 await advanceTask.WaitAsync(TimeSpan.FromSeconds(5));
             }
         }
+    }
+
+    [Fact]
+    public void ClassifyReportsOkDegradedOrUnavailableFromRequiredFlags()
+    {
+        static Task Nop(CancellationToken _) => Task.CompletedTask;
+        DependencyProbe[] probes =
+        [
+            new("postgres", Required: true, Nop),
+            new("redis", Required: false, Nop),
+        ];
+
+        Assert.Equal(HealthState.Ok, DependencyHealth.Classify(probes, []));
+        Assert.Equal(HealthState.Degraded, DependencyHealth.Classify(probes, ["redis"]));
+        Assert.Equal(HealthState.Unavailable, DependencyHealth.Classify(probes, ["postgres"]));
+        Assert.Equal(HealthState.Unavailable, DependencyHealth.Classify(probes, ["postgres", "redis"]));
     }
 
     [Fact]
