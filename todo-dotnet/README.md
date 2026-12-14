@@ -47,9 +47,9 @@ The API reads Aspire-injected connection strings and optional build identity:
 | `BuildCommit` | Reported by `/version` | `unknown` |
 | `HOSTNAME` | Replica identity (`replica` field and `X-Served-By`) | machine hostname; empty omits both |
 
-`migrate` names a missing `ConnectionStrings:tododb` in its failure message (the
-value is never logged). The running API reports missing or unhealthy dependencies
-via `GET /health`.
+`migrate` and `migrate version` name a missing `ConnectionStrings:tododb` in
+their failure message (the value is never logged). The running API reports
+missing or unhealthy dependencies via `GET /health`.
 
 | Request | What it does |
 | --- | --- |
@@ -65,8 +65,9 @@ Every committed write attempts to delete `todo:list`. If that `DEL` fails while
 the old key survives, the write still succeeds and a stale `X-Cache: hit` is
 allowed until the key's original TTL expires. Unknown routes return
 `404 {"error":"not found"}` with `Content-Type: application/json` (no HTML SPA
-fallback). The published executable also accepts `migrate` to apply EF migrations
-and exit.
+fallback). The published executable also accepts `migrate` to apply EF
+migrations and `migrate version` to print the last applied migration id (or
+`none`) and exit.
 
 ## Run it with Aspire
 
