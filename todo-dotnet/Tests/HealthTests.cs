@@ -33,14 +33,19 @@ public sealed class HealthTests
             Assert.False(doc.RootElement.TryGetProperty("failed", out _));
         }
 
-        // Redis only.
+        // Redis only — optional cache; readiness stays 200 with degraded status.
         await using (var factory = CreateFactory(database.ConnectionString, "localhost:1"))
         {
             var client = factory.CreateClient();
             using var response = await client.GetAsync("/health");
-            Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
             Assert.Equal("health-replica", response.Headers.GetValues("X-Served-By").Single());
-            AssertFailed(await response.Content.ReadAsStringAsync(), "redis");
+            using var doc = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync());
+            Assert.Equal("degraded", doc.RootElement.GetProperty("status").GetString());
+            var failed = doc.RootElement.GetProperty("failed").EnumerateArray()
+                .Select(e => e.GetString())
+                .ToArray();
+            Assert.Equal(new[] { "redis" }, failed);
         }
 
         // Postgres only.
