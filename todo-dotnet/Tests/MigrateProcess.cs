@@ -1,14 +1,20 @@
 using System.Diagnostics;
-using System.Text;
 
 namespace Todo.Tests;
 
 internal static class MigrateProcess
 {
     private static readonly string ApiDll = Path.Combine(AppContext.BaseDirectory, "Todo.Api.dll");
+    private static readonly TimeSpan WatchdogTimeout = TimeSpan.FromMinutes(2);
+
+    internal static Task<MigrateResult> RunAsync(
+        string tododbConnectionString,
+        CancellationToken cancellationToken = default) =>
+        RunAsync(tododbConnectionString, [], cancellationToken);
 
     internal static async Task<MigrateResult> RunAsync(
         string tododbConnectionString,
+        string[] subcommand,
         CancellationToken cancellationToken = default)
     {
         if (!File.Exists(ApiDll))
@@ -28,38 +34,58 @@ internal static class MigrateProcess
             UseShellExecute = false,
             CreateNoWindow = true,
         };
+        foreach (var arg in subcommand)
+        {
+            start.ArgumentList.Add(arg);
+        }
+
         start.Environment["ConnectionStrings__tododb"] = tododbConnectionString;
         // Keep ASP.NET from binding an HTTP port in migrate mode if startup races.
         start.Environment["ASPNETCORE_URLS"] = "";
 
         using var process = new Process { StartInfo = start };
-        var stdout = new StringBuilder();
-        var stderr = new StringBuilder();
-        process.OutputDataReceived += (_, e) =>
-        {
-            if (e.Data is not null)
-            {
-                stdout.AppendLine(e.Data);
-            }
-        };
-        process.ErrorDataReceived += (_, e) =>
-        {
-            if (e.Data is not null)
-            {
-                stderr.AppendLine(e.Data);
-            }
-        };
-
         if (!process.Start())
         {
             throw new InvalidOperationException("Failed to start migrate process.");
         }
 
-        process.BeginOutputReadLine();
-        process.BeginErrorReadLine();
-        await process.WaitForExitAsync(cancellationToken);
+        var stdoutTask = process.StandardOutput.ReadToEndAsync(CancellationToken.None);
+        var stderrTask = process.StandardError.ReadToEndAsync(CancellationToken.None);
 
-        return new MigrateResult(process.ExitCode, stdout.ToString(), stderr.ToString());
+        using var watchdog = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        watchdog.CancelAfter(WatchdogTimeout);
+
+        try
+        {
+            await process.WaitForExitAsync(watchdog.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            try
+            {
+                process.Kill(entireProcessTree: true);
+            }
+            catch (InvalidOperationException)
+            {
+                // Process exited before Kill ran.
+            }
+
+            await process.WaitForExitAsync(CancellationToken.None);
+
+            if (!cancellationToken.IsCancellationRequested)
+            {
+                var command = subcommand.Length == 0
+                    ? "migrate"
+                    : $"migrate {string.Join(' ', subcommand)}";
+                throw new TimeoutException(
+                    $"Process 'dotnet Todo.Api.dll {command}' did not exit within {WatchdogTimeout}.");
+            }
+
+            throw;
+        }
+
+        await Task.WhenAll(stdoutTask, stderrTask);
+        return new MigrateResult(process.ExitCode, stdoutTask.Result, stderrTask.Result);
     }
 }
 
