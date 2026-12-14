@@ -40,12 +40,7 @@ public sealed class HealthTests
             using var response = await client.GetAsync("/health");
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
             Assert.Equal("health-replica", response.Headers.GetValues("X-Served-By").Single());
-            using var doc = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync());
-            Assert.Equal("degraded", doc.RootElement.GetProperty("status").GetString());
-            var failed = doc.RootElement.GetProperty("failed").EnumerateArray()
-                .Select(e => e.GetString())
-                .ToArray();
-            Assert.Equal(new[] { "redis" }, failed);
+            AssertFailed(await response.Content.ReadAsStringAsync(), "degraded", "redis");
         }
 
         // Postgres only.
@@ -57,7 +52,7 @@ public sealed class HealthTests
             using var response = await client.GetAsync("/health");
             Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
             Assert.Equal("health-replica", response.Headers.GetValues("X-Served-By").Single());
-            AssertFailed(await response.Content.ReadAsStringAsync(), "postgres");
+            AssertFailed(await response.Content.ReadAsStringAsync(), "unavailable", "postgres");
         }
 
         // Both, ordered postgres then redis.
@@ -69,7 +64,7 @@ public sealed class HealthTests
             using var response = await client.GetAsync("/health");
             Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
             Assert.Equal("health-replica", response.Headers.GetValues("X-Served-By").Single());
-            AssertFailed(await response.Content.ReadAsStringAsync(), "postgres", "redis");
+            AssertFailed(await response.Content.ReadAsStringAsync(), "unavailable", "postgres", "redis");
         }
     }
 
@@ -394,12 +389,7 @@ public sealed class HealthTests
                 sw.Elapsed < TimeSpan.FromSeconds(5),
                 $"cold Redis connect starved the health deadline: {sw.Elapsed}");
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-            using var doc = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync());
-            Assert.Equal("degraded", doc.RootElement.GetProperty("status").GetString());
-            var failed = doc.RootElement.GetProperty("failed").EnumerateArray()
-                .Select(e => e.GetString())
-                .ToArray();
-            Assert.Equal(new[] { "redis" }, failed);
+            AssertFailed(await response.Content.ReadAsStringAsync(), "degraded", "redis");
         }
         finally
         {
@@ -529,7 +519,7 @@ public sealed class HealthTests
         using var response = await client.GetAsync("/health");
         Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
         Assert.Equal("health-replica", response.Headers.GetValues("X-Served-By").Single());
-        AssertFailed(await response.Content.ReadAsStringAsync(), "postgres");
+        AssertFailed(await response.Content.ReadAsStringAsync(), "unavailable", "postgres");
     }
 
     private static async Task AcceptAndHoldAsync(TcpListener listener, List<TcpClient> heldClients)
@@ -564,14 +554,14 @@ public sealed class HealthTests
             ["HOSTNAME"] = "health-replica",
         });
 
-    private static void AssertFailed(string body, params string[] expected)
+    private static void AssertFailed(string body, string expectedStatus, params string[] expectedFailed)
     {
         using var doc = JsonDocument.Parse(body);
-        Assert.Equal("unavailable", doc.RootElement.GetProperty("status").GetString());
+        Assert.Equal(expectedStatus, doc.RootElement.GetProperty("status").GetString());
         var failed = doc.RootElement.GetProperty("failed").EnumerateArray()
             .Select(e => e.GetString())
             .ToArray();
-        Assert.Equal(expected, failed);
+        Assert.Equal(expectedFailed, failed);
     }
 }
 
