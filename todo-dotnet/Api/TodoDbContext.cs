@@ -43,5 +43,10 @@ internal sealed class TodoDbContext(DbContextOptions<TodoDbContext> options) : D
             .IsRequired()
             .HasDefaultValueSql("now()")
             .ValueGeneratedOnAdd();
+
+        // The same index as the Go example's second migration. It also gives this example a schema change to revert.
+        todos.HasIndex(t => t.UpdatedAt)
+            .HasDatabaseName("todos_done_updated_at_idx")
+            .HasFilter("done");
     }
 }

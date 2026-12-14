@@ -55,6 +55,10 @@ namespace Todo.Api.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("UpdatedAt")
+                        .HasDatabaseName("todos_done_updated_at_idx")
+                        .HasFilter("done");
+
                     b.ToTable("todos", null, t =>
                         {
                             t.HasCheckConstraint("todos_title_length", "char_length(title) BETWEEN 1 AND 200");
