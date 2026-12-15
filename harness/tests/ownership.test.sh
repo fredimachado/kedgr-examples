@@ -433,14 +433,10 @@ EOF
     bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop >"$TEST_DAEMON_DIR/tmp/f5a.out" 2>&1 &
   local rpid=$!
 
-  local reached=0 i
-  for i in $(seq 1 100); do
-    if [[ -f "$inflight" ]]; then
-      reached=1
-      break
-    fi
-    sleep 0.1
-  done
+  local reached=0
+  if wait_for_file "$inflight" "$rpid" 60; then
+    reached=1
+  fi
   expect_code "f5_inflight_create: docker run entered in-flight window" 1 "$reached" "$(cat "$TEST_DAEMON_DIR/tmp/f5a.out")"
 
   kill -TERM "$rpid"
@@ -804,7 +800,6 @@ EOF
   [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
   local out_file="$TEST_DAEMON_DIR/tmp/f5-stall.out"
   local t0 t1 elapsed
-  t0=$SECONDS
   TMPDIR="$TEST_DAEMON_DIR/tmp" \
   HARNESS_RUN_ID="kx-f5stall1" \
   HARNESS_CREATE_TIMEOUT=15 \
@@ -814,16 +809,13 @@ EOF
     bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop >"$out_file" 2>&1 &
   local rpid=$!
 
-  local reached=0 i
-  for i in $(seq 1 100); do
-    if [[ -f "$inflight" ]]; then
-      reached=1
-      break
-    fi
-    sleep 0.1
-  done
+  local reached=0
+  if wait_for_file "$inflight" "$rpid" 60; then
+    reached=1
+  fi
   expect_code "f5_stalled_create: entered stalled docker run" 1 "$reached" "$(cat "$out_file")"
 
+  t0=$SECONDS
   kill -TERM "$rpid"
   local rc=0
   wait "$rpid" || rc=$?
@@ -891,14 +883,10 @@ EOF
     bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop >"$TEST_DAEMON_DIR/tmp/f13-b.out" 2>&1 &
   local pb=$!
 
-  local built=0 i
-  for i in $(seq 1 120); do
-    if [[ -f "$b_built" ]]; then
-      built=1
-      break
-    fi
-    sleep 0.1
-  done
+  local built=0
+  if wait_for_file "$b_built" "$pb" 60; then
+    built=1
+  fi
   expect_code "f13_concurrent: run B finished build and paused" 1 "$built" "$(cat "$TEST_DAEMON_DIR/tmp/f13-b.out")"
   local b_iid=""
   [[ -s "$b_iid_file" ]] && b_iid="$(cat "$b_iid_file")"
