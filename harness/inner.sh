@@ -21,6 +21,8 @@ source /src/harness/images.sh
 source /src/harness/manifest.sh
 # shellcheck source=./kedgr.sh
 source /src/harness/kedgr.sh
+# shellcheck source=./s3.sh
+source /src/harness/s3.sh
 
 if [[ "${HARNESS_SAVE:-0}" -eq 1 ]]; then
   bundle_save /save "$@"

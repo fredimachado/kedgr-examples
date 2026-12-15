@@ -728,6 +728,7 @@ test_bundle_save_chowns_only_written_paths() {
     "$cdir/out/1.tar" \
     "$cdir/out/2.tar" \
     "$cdir/out/3.tar" \
+    "$cdir/out/4.tar" \
     "$cdir/out/index.tsv" \
     "---")"
   expect_eq "bsave_written_paths: chown receives exact written paths only" "$want_args" "$got_args"
@@ -817,6 +818,7 @@ test_bundle_save_failure_chowns_partial_writes_and_keeps_status() {
     "$cdir/out/.index.tsv.tmp" \
     "$cdir/out/1.tar" \
     "$cdir/out/2.tar" \
+    "$cdir/out/3.tar" \
     "---")"
   expect_eq "bsave_partial_fail: chowns only paths written before failure" "$want_args" "$got_args"
   expect_not_contains "bsave_partial_fail: runner/ never passed to chown" "$got_args" "$cdir/out/runner"

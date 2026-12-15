@@ -83,6 +83,12 @@ DOCKER_HOST=unix:///var/run/docker.sock bash harness/run.sh --keep todo-dev
 
 ## Offline bundles (`--save` and `--images`)
 
+The S3 fixture is `versity/versitygw:v1.12.0`, pinned in `fixture.images` to
+`sha256:6c597c8e9f7aa4ea25ebc1c414349949d1b385a08eac84705e1ec2a876bb8158`.
+F32 found no qualifying maintained MinIO Docker Hub tag. Use this same pinned
+recipe for an ops S3 deployment. `--save DIR noop` includes the S3 image along
+with the registry and fixture server.
+
 Produce a self-contained bundle on a machine with internet (`DIR` must be new or
 empty; `--save` is mutually exclusive with `--images` and `--keep`):
 
@@ -155,10 +161,16 @@ disjoint-subnet test):
 DOCKER_HOST=unix:///var/tmp/berthy-phase2/docker.sock \
 HARNESS_TEST_ROOTFS=/path/to/bundle/runner/rootfs.tar \
 HARNESS_TEST_BUNDLE=/path/to/bundle \
+HARNESS_TEST_KEDGR=/path/to/bundle/kedgr/kedgr-linux-amd64 \
 HARNESS_TEST_SERVER_TAR=/path/to/server.tar \
 HARNESS_TEST_APP_TAR=/path/to/alpine.tar \
   bash harness/tests/run.sh
 ```
+
+The whole suite also needs the scenario images used by H2's tests, including
+`alpine/socat:latest`. Save `todo-dev` for that bundle; a `noop` bundle suffices
+for the S3 forward scenario alone. `HARNESS_TEST_KEDGR` supplies the pinned
+released CLI without downloading it on the Linux host.
 
 The disposable-daemon tests run on Linux only (`harness/tests/daemon.sh` mounts
 a Unix socket owned by the caller's group and keeps its temp root under
@@ -166,3 +178,79 @@ a Unix socket owned by the caller's group and keeps its temp root under
 tmpfs). On Docker Desktop, those tests are skipped with a message while the
 host-side tests (`manifest.test.sh`, `kedgr.test.sh`, `--save` flag validation,
 and H1 host checks) and `harness/run.sh` itself still run.
+
+## S3 and private CA helpers
+
+`inner.sh` sources `s3.sh` after `kedgr.sh`. Scenario signatures are:
+
+```bash
+s3_start
+s3_make_bucket ENDPOINT NAME
+s3_keys ENDPOINT BUCKET PREFIX
+s3_get ENDPOINT BUCKET KEY [FIRST-LAST]
+backup_added BEFORE AFTER PAYLOAD
+backup_new_pair BEFORE AFTER
+sidecar_check KIND RUN SIDECAR PROJECT ENV
+ca_make DIR
+ca_issue DIR NAME IP
+server_trust_ca NAME CA_CRT
+```
+
+`s3_start` loads the pinned fixture and sets `S3_ENDPOINT`, `S3_ACCESS_KEY`,
+`S3_SECRET_KEY` and `S3_REGION`. It serves HTTP on `127.0.0.1:9000` inside the
+runner's namespace. F32 found that the POSIX backend must already exist, so
+the fixture mounts `s3-data` at `/data`. The region defaults to `eu-central-1`.
+Set `S3_REGION` to the destination's region for every other endpoint, including
+`us-east-1` for ops. Set `S3_CACERT` to pass `--cacert` for private HTTPS.
+
+F32 found that a bucket outside `us-east-1` needs a
+`CreateBucketConfiguration` body containing its `LocationConstraint`.
+`s3_make_bucket` sends that body. Signed GETs send the empty-payload SHA-256
+header explicitly, which Debian curl 7.88 requires. Listings reject HTTP
+failures, truncation, unreadable XML, mismatched key counts and escaped keys.
+The parser supports plain XML text keys and requires complete `Contents` records
+with exactly one `Key` each; unsupported keys or malformed records are errors.
+`s3_get` requires status 200 for a full GET. A range requires status 206, a
+matching `Content-Range` and exactly the requested number of bytes. These
+checks finish before any body is written to stdout.
+
+A fresh fixture reaches the S3 service through an SSH reverse forward:
+
+```bash
+s3_start
+# F32: Docker refuses one-character container names, so use a1 rather than a.
+servers_up a1
+server_forward a1 9000
+s3_make_bucket "$S3_ENDPOINT" example
+server_ssh a1 "curl -fsS --aws-sigv4 aws:amz:$S3_REGION:s3 \
+  --user '$S3_ACCESS_KEY:$S3_SECRET_KEY' \
+  -H x-amz-content-sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 \
+  http://127.0.0.1:9000/"
+finish
+```
+
+Use `HARNESS_SCENARIOS_DIR` to run a copy of
+`harness/tests/scenarios/s3-contract.sh` online or with `--images DIR`. The
+Linux S3 tests pass that scenario through the same variable on their disposable
+test daemon. The scenario checks exact keys, a byte range, a full GET and the
+fresh server's signed bucket listing.
+
+Treat a backup as its payload and description file together. Pass complete
+before/after listings to `backup_added`, which requires exactly the requested
+new payload and its sidecar and prints the sidecar key. `backup_new_pair`
+requires exactly one new pair and prints `PAYLOAD<TAB>DESCRIPTION`. State
+payloads end only in `.db`, which maps to `.json`. Application payloads end in
+`.tar.gz` or `.gz`, optionally followed by `.enc`; strip that optional suffix
+before mapping the archive suffix to `.json`. `.db.enc` and unknown suffixes fail.
+`sidecar_check` compares size, SHA-256, project and environment. For `backup`
+it also checks `run_id` and requires a 16-character lowercase hex `key_id`
+only when the payload ends in `.enc`. For `state`, it ignores `run_id`,
+requires that key ID and prints it for comparison with the environment's key.
+
+Create CA material under `$HOME`, for example `ca_make "$HOME/ca"` then
+`ca_issue "$HOME/ca" s3 172.26.0.2`. The helpers use `umask 077` and issue an
+IP subjectAltName in `server.crt` beside `server.key`, `ca.crt` and `ca.key`.
+`server_trust_ca` copies the CA into the fixture trust store and runs
+`update-ca-certificates`. It restarts `kedgr` only if the unit is active, then
+waits for the agent's `/healthz` on the fixture address at port 7710. Installing
+trust before setup succeeds without trying to restart an absent agent.
