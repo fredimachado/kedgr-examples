@@ -246,7 +246,6 @@ if [[ "$HARNESS_SAVE" -eq 1 ]]; then
 
   (
     HARNESS_BUNDLE_DIR="" HARNESS_SAVE=1 HARNESS_SAVE_DIR="$HARNESS_SAVE_DIR" \
-      HARNESS_SAVE_OWNER="$(id -u):$(id -g)" \
       run_one "$IMAGE_ID" "${SCENARIOS[0]}" "$SCEN_RUN_ID" "$SCEN_TOKEN" "$SCEN_RUN_DIR" "${SCENARIOS[@]:1}"
   ) &
   CURRENT_CHILD=$!

@@ -403,24 +403,20 @@ images_ready() {
   done <<< "$parsed"
 }
 
-# _bundle_chown_out OUT: return ownership of bundle files written as root inside
-# the runner container to the caller's uid:gid when HARNESS_SAVE_OWNER is set.
+# _bundle_chown_out OUT: return ownership of entries written inside OUT by
+# bundle_save (never OUT itself) to OUT's own uid:gid as seen by the container.
 _bundle_chown_out() {
   local out="${1:-}"
   [[ -n "$out" && -d "$out" ]] || return 0
-  local owner="${HARNESS_SAVE_OWNER:-}"
-  [[ -n "$owner" ]] || return 0
-  if [[ ! "$owner" =~ ^[0-9]+:[0-9]+$ ]]; then
-    printf 'harness: invalid HARNESS_SAVE_OWNER: %q\n' "$owner" >&2
-    return 1
-  fi
-  chown -R -- "$owner" "$out"
+  local owner
+  owner="$(stat -c '%u:%g' "$out")" || return 1
+  find "$out" -mindepth 1 -exec chown -h -- "$owner" {} +
 }
 
 # bundle_save OUT SCENARIO...: save mode only (inside the runner's private daemon).
 # Fetches the verified CLI to OUT/kedgr, builds/pulls fixture.images + union of
 # each scenario's .images, docker-saves one tar per distinct target, writes index.tsv last.
-# Always restores ownership to HARNESS_SAVE_OWNER on success and on failure (H2-1).
+# Always restores ownership of created entries to OUT's owner on success and failure.
 bundle_save() {
   local out="${1:?usage: bundle_save OUT SCENARIO...}"
   shift
