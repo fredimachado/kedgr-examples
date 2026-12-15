@@ -1,0 +1,62 @@
+# The thumbs example: one project with two Kedgr apps (a multi-role image app
+# and Redis) deployed across a two-server cluster. This is the base manifest;
+# kedgr.prod.yml adds the servers, placement, S3 destination, and backups.
+project: thumbs
+min_version: 3.0.0
+
+# Kedgr generates REDIS_PASSWORD before the first deploy.
+secrets:
+  REDIS_PASSWORD:
+    generate: {format: hex}
+
+# Guided setup prompts for the GitHub token with read:packages scope.
+registries:
+  ghcr.io:
+    username: fredimachado
+    password_secret: GHCR_TOKEN
+
+apps:
+  # One image, three roles: web accepts uploads, worker scales thumbnails in the
+  # background, and files owns the named volume for originals and thumbnails.
+  media:
+    kind: image
+    image: ghcr.io/fredimachado/thumbs
+    depends_on: [redis]
+    roles:
+      web:
+        port: 8080
+        health:
+          # The distroless image has no curl: /app/bin/healthcheck hits /health.
+          test: ["CMD", "/app/bin/healthcheck"]
+      worker:
+        command: ["/app/bin/worker"]
+        # Workers do not listen on HTTP; Kedgr confirms they stay up for 15s.
+        health:
+          uptime: 15s
+      files:
+        command: ["/app/bin/files"]
+        port: 8080
+        volumes: ["files:/data"]
+        health:
+          test: ["CMD", "/app/bin/healthcheck"]
+    env:
+      plain:
+        REDIS_ADDR: thumbs-redis:6379
+        FILES_URL: http://media-files:8080
+      secret:
+        - REDIS_PASSWORD
+    deploy:
+      # Leave `order` unset: deploy.order applies to the whole app, not a single
+      # role. With it unset, Kedgr chooses stop-first for `files` (which mounts a
+      # read-write volume, preventing two versions writing at once) and
+      # start-first for stateless `web` and `worker`.
+      deploy_timeout: 120s
+      drain_timeout: 30s
+
+  # Queue and job status store (no persistence; see deploy/redis.yml).
+  redis:
+    kind: compose
+    file: deploy/redis.yml
+    env:
+      secret:
+        - REDIS_PASSWORD
