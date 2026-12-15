@@ -74,7 +74,11 @@ if [[ "$HARNESS_SAVE" -eq 1 ]]; then
     die "save path exists and is not a directory: $HARNESS_SAVE_DIR"
   fi
   if [[ -d "$HARNESS_SAVE_DIR" ]]; then
-    if [[ -n "$(ls -A "$HARNESS_SAVE_DIR")" ]]; then
+    save_entries=""
+    if ! save_entries="$(ls -A -- "$HARNESS_SAVE_DIR" 2>&1)"; then
+      die "cannot inspect save directory '$HARNESS_SAVE_DIR': $save_entries"
+    fi
+    if [[ -n "$save_entries" ]]; then
       die "save directory must be empty or new: $HARNESS_SAVE_DIR"
     fi
   fi
@@ -242,6 +246,7 @@ if [[ "$HARNESS_SAVE" -eq 1 ]]; then
 
   (
     HARNESS_BUNDLE_DIR="" HARNESS_SAVE=1 HARNESS_SAVE_DIR="$HARNESS_SAVE_DIR" \
+      HARNESS_SAVE_OWNER="$(id -u):$(id -g)" \
       run_one "$IMAGE_ID" "${SCENARIOS[0]}" "$SCEN_RUN_ID" "$SCEN_TOKEN" "$SCEN_RUN_DIR" "${SCENARIOS[@]:1}"
   ) &
   CURRENT_CHILD=$!

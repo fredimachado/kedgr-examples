@@ -574,6 +574,9 @@ run_exec() {
   if [[ "${HARNESS_SAVE:-0}" -eq 1 ]]; then
     env_args+=(-e HARNESS_SAVE=1)
   fi
+  if [[ -n "${HARNESS_SAVE_OWNER:-}" ]]; then
+    env_args+=(-e "HARNESS_SAVE_OWNER=$HARNESS_SAVE_OWNER")
+  fi
   d exec "${env_args[@]}" "$RUN_CID" "$@"
 }
 

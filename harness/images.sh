@@ -403,77 +403,107 @@ images_ready() {
   done <<< "$parsed"
 }
 
+# _bundle_chown_out OUT: return ownership of bundle files written as root inside
+# the runner container to the caller's uid:gid when HARNESS_SAVE_OWNER is set.
+_bundle_chown_out() {
+  local out="${1:-}"
+  [[ -n "$out" && -d "$out" ]] || return 0
+  local owner="${HARNESS_SAVE_OWNER:-}"
+  [[ -n "$owner" ]] || return 0
+  if [[ ! "$owner" =~ ^[0-9]+:[0-9]+$ ]]; then
+    printf 'harness: invalid HARNESS_SAVE_OWNER: %q\n' "$owner" >&2
+    return 1
+  fi
+  chown -R -- "$owner" "$out"
+}
+
 # bundle_save OUT SCENARIO...: save mode only (inside the runner's private daemon).
 # Fetches the verified CLI to OUT/kedgr, builds/pulls fixture.images + union of
 # each scenario's .images, docker-saves one tar per distinct target, writes index.tsv last.
+# Always restores ownership to HARNESS_SAVE_OWNER on success and on failure (H2-1).
 bundle_save() {
   local out="${1:?usage: bundle_save OUT SCENARIO...}"
   shift
   (( $# >= 1 )) || die "bundle_save: at least one scenario is required"
   [[ -d "$out" ]] || die "bundle_save: output directory does not exist: $out"
 
-  local -a images_files=("$_IMAGES_LIB_DIR/fixture.images")
-  local scen scen_path scen_dir sibling
-  for scen in "$@"; do
-    scen_path="$(_resolve_scenario_file "$scen")"
-    scen_dir="$(dirname "$scen_path")"
-    sibling="$scen_dir/$scen.images"
-    if [[ -f "$sibling" ]]; then
-      images_files+=("$sibling")
-    elif [[ "$scen_dir" == "$_IMAGES_LIB_DIR/scenarios" && "$scen" != "noop" ]]; then
-      die "bundle_save: missing images file for example scenario '$scen': $sibling"
-    fi
-  done
-
-  local -A all_recipes=()
-  local -a all_targets=()
-  local img_file parsed line target
-  local -a fields=()
-  for img_file in "${images_files[@]}"; do
-    parsed="$(parse_images_file "$img_file")"
-    while IFS= read -r line; do
-      [[ -z "$line" ]] && continue
-      IFS=$'\t' read -r -a fields <<< "$line"
-      target="${fields[2]}"
-      if [[ -n "${all_recipes[$target]:-}" ]]; then
-        if [[ "${all_recipes[$target]}" != "$line" ]]; then
-          die "bundle_save: conflicting recipes for target '$target'"
-        fi
-        continue
+  (
+    set -euo pipefail
+    # shellcheck disable=SC2329 # invoked by EXIT trap
+    _bundle_save_exit() {
+      local st=$?
+      set +e
+      trap - EXIT
+      if ! _bundle_chown_out "$out"; then
+        st=1
       fi
-      all_recipes["$target"]="$line"
-      all_targets+=("$target")
-    done <<< "$parsed"
-  done
+      exit "$st"
+    }
+    trap _bundle_save_exit EXIT
 
-  # Fetch verified CLI and copy to OUT/kedgr/<filename>.
-  kedgr_fetch
-  local entry fname want_sha got_sha
-  entry="$(_kedgr_read_version)"
-  read -r _ fname want_sha <<< "$entry"
-  mkdir -p "$out/kedgr"
-  chmod 755 "$out/kedgr"
-  cp -- "$KEDGR" "$out/kedgr/$fname"
-  chmod 644 "$out/kedgr/$fname"
-  got_sha="$(sha256sum "$out/kedgr/$fname" | awk '{print $1}')"
-  [[ "$got_sha" == "$want_sha" ]] || die "bundle_save: copied CLI checksum mismatch for $fname"
+    local -a images_files=("$_IMAGES_LIB_DIR/fixture.images")
+    local scen scen_path scen_dir sibling
+    for scen in "$@"; do
+      scen_path="$(_resolve_scenario_file "$scen")"
+      scen_dir="$(dirname "$scen_path")"
+      sibling="$scen_dir/$scen.images"
+      if [[ -f "$sibling" ]]; then
+        images_files+=("$sibling")
+      elif [[ "$scen_dir" == "$_IMAGES_LIB_DIR/scenarios" && "$scen" != "noop" ]]; then
+        die "bundle_save: missing images file for example scenario '$scen': $sibling"
+      fi
+    done
 
-  local tmp_idx="$out/.index.tsv.tmp"
-  : > "$tmp_idx"
-  local idx=0 verb src tar_file tar_sha
-  for target in "${all_targets[@]}"; do
-    idx=$((idx + 1))
-    IFS=$'\t' read -r -a fields <<< "${all_recipes[$target]}"
-    verb="${fields[0]}"
-    src="${fields[1]}"
-    _images_execute_recipe "$verb" "$src" "$target" "${fields[@]:3}"
-    tar_file="${idx}.tar"
-    d save -o "$out/$tar_file" "$target"
-    chmod 644 "$out/$tar_file"
-    tar_sha="$(sha256sum "$out/$tar_file" | awk '{print $1}')"
-    printf '%s\t%s\t%s\n' "$tar_file" "$target" "$tar_sha" >> "$tmp_idx"
-  done
+    local -A all_recipes=()
+    local -a all_targets=()
+    local img_file parsed line target
+    local -a fields=()
+    for img_file in "${images_files[@]}"; do
+      parsed="$(parse_images_file "$img_file")"
+      while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        IFS=$'\t' read -r -a fields <<< "$line"
+        target="${fields[2]}"
+        if [[ -n "${all_recipes[$target]:-}" ]]; then
+          if [[ "${all_recipes[$target]}" != "$line" ]]; then
+            die "bundle_save: conflicting recipes for target '$target'"
+          fi
+          continue
+        fi
+        all_recipes["$target"]="$line"
+        all_targets+=("$target")
+      done <<< "$parsed"
+    done
 
-  chmod 644 "$tmp_idx"
-  mv -f -- "$tmp_idx" "$out/index.tsv"
+    # Fetch verified CLI and copy to OUT/kedgr/<filename>.
+    kedgr_fetch
+    local entry fname want_sha got_sha
+    entry="$(_kedgr_read_version)"
+    read -r _ fname want_sha <<< "$entry"
+    mkdir -p "$out/kedgr"
+    chmod 755 "$out/kedgr"
+    cp -- "$KEDGR" "$out/kedgr/$fname"
+    chmod 755 "$out/kedgr/$fname"
+    got_sha="$(sha256sum "$out/kedgr/$fname" | awk '{print $1}')"
+    [[ "$got_sha" == "$want_sha" ]] || die "bundle_save: copied CLI checksum mismatch for $fname"
+
+    local tmp_idx="$out/.index.tsv.tmp"
+    : > "$tmp_idx"
+    local idx=0 verb src tar_file tar_sha
+    for target in "${all_targets[@]}"; do
+      idx=$((idx + 1))
+      IFS=$'\t' read -r -a fields <<< "${all_recipes[$target]}"
+      verb="${fields[0]}"
+      src="${fields[1]}"
+      _images_execute_recipe "$verb" "$src" "$target" "${fields[@]:3}"
+      tar_file="${idx}.tar"
+      d save -o "$out/$tar_file" "$target"
+      chmod 644 "$out/$tar_file"
+      tar_sha="$(sha256sum "$out/$tar_file" | awk '{print $1}')"
+      printf '%s\t%s\t%s\n' "$tar_file" "$target" "$tar_sha" >> "$tmp_idx"
+    done
+
+    chmod 644 "$tmp_idx"
+    mv -f -- "$tmp_idx" "$out/index.tsv"
+  )
 }
