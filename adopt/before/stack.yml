@@ -1,0 +1,22 @@
+# Existing Swarm stack before Kedgr takes it over.
+# Deploy after creating the overlay network and starting .kedgr/deploy/data.yml:
+#   docker stack deploy -c before/stack.yml tasks
+services:
+  api:
+    image: ${TODO_API_IMAGE}        # tagless repo@sha256:... digest for Kedgr v3.0.0 adoption
+    environment:
+      DB_HOST: tasks-db
+      DB_PORT: "5432"
+      DB_NAME: tasks
+      DB_USER: tasks
+      REDIS_HOST: tasks-redis
+      LOG_LEVEL: info
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    ports: ["8080:8080"]            # removed before adoption; Kedgr refuses published ports
+    networks: [tasks_net]
+    deploy: { replicas: 1 }
+
+networks:
+  tasks_net:
+    external: true                  # created first: docker network create --driver overlay --attachable tasks_net
