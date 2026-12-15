@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/fredimachado/kedgr-examples/thumbs/app/internal/config"
 )
 
 func envOf(values map[string]string) env {
@@ -78,17 +80,29 @@ func TestHealthcheckExitCodeFollowsTheHealthEndpoint(t *testing.T) {
 
 func TestCommandsRejectArgumentsAndInvalidConfiguration(t *testing.T) {
 	for name, command := range commands {
-		if err := command(context.Background(), []string{"extra"}, envOf(nil)); err == nil {
-			t.Errorf("%s accepted extra argument", name)
-		}
+		t.Run(name+"/extra-argument", func(t *testing.T) {
+			if err := command(context.Background(), []string{"extra"}, envOf(nil)); err == nil || err.Error() != usage {
+				t.Errorf("%s error = %v, want %q", name, err, usage)
+			}
+		})
 	}
-	for _, values := range []map[string]string{
-		{"PORT": "0"}, {"PORT": "65536"}, {"LOG_LEVEL": "noisy"},
-		{"REDIS_ADDR": "no-port", "REDIS_PASSWORD": "secret-value", "FILES_URL": "file:///tmp"},
+	for _, tt := range []struct{ name, setting, value string }{
+		{"port-below-minimum", "PORT", "0"},
+		{"port-above-maximum", "PORT", "65536"},
+		{"log-level", "LOG_LEVEL", "noisy"},
+		{"redis-address", "REDIS_ADDR", "no-port"},
+		{"files-url", "FILES_URL", "file:///tmp"},
 	} {
-		err := serve(context.Background(), nil, envOf(values))
-		if err == nil || strings.Contains(err.Error(), "secret-value") {
-			t.Fatalf("invalid configuration error = %v", err)
-		}
+		t.Run(tt.name, func(t *testing.T) {
+			values := map[string]string{
+				"PORT": "8080", "LOG_LEVEL": "info", "REDIS_ADDR": "127.0.0.1:6379",
+				"REDIS_PASSWORD": "secret-value", "FILES_URL": "http://127.0.0.1:18081",
+			}
+			values[tt.setting] = tt.value
+			_, err := config.Load(envOf(values).getenv, config.NeedRedis|config.NeedFiles)
+			if err == nil || !strings.Contains(err.Error(), tt.setting) || strings.Contains(err.Error(), "secret-value") {
+				t.Fatalf("invalid %s error = %v, want an error naming %s without the password", tt.setting, err, tt.setting)
+			}
+		})
 	}
 }

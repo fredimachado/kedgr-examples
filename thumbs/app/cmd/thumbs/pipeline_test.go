@@ -172,11 +172,12 @@ func TestHealthFailsWhenEitherDependencyFails(t *testing.T) {
 
 func TestWebReadsStatusesAndCompletedThumbnails(t *testing.T) {
 	id := strings.Repeat("a", 32)
+	want := job.Status{ID: id, State: job.Done, Worker: "worker1", Width: 256, Height: 128}
 	q := fakeQueue{get: func(_ context.Context, got string) (job.Status, error) {
 		if got != id {
 			return job.Status{}, fs.ErrNotExist
 		}
-		return job.Status{ID: id, State: job.Done, Worker: "worker1", Width: 256, Height: 128}, nil
+		return want, nil
 	}}
 	f := fakeFiles{open: func(_ context.Context, got string, k store.Kind) (io.ReadCloser, error) {
 		if got != id || k != store.Thumb {
@@ -194,12 +195,38 @@ func TestWebReadsStatusesAndCompletedThumbnails(t *testing.T) {
 		if strings.HasSuffix(path, "/thumb") && (w.Header().Get("Content-Type") != "image/png" || w.Body.String() != "PNG bytes") {
 			t.Fatalf("thumbnail = %s", w.Body)
 		}
+		if !strings.HasSuffix(path, "/thumb") {
+			var got job.Status
+			if err := json.NewDecoder(w.Body).Decode(&got); err != nil {
+				t.Fatalf("decode status: %v", err)
+			}
+			if got != want {
+				t.Fatalf("status = %+v, want %+v", got, want)
+			}
+		}
 	}
 	q.get = func(context.Context, string) (job.Status, error) { return job.Status{ID: id, State: job.Queued}, nil }
 	w := httptest.NewRecorder()
 	webHandler(q, f, "web1", testLogger()).ServeHTTP(w, httptest.NewRequest("GET", "/images/"+id+"/thumb", nil))
 	if w.Code != 404 {
 		t.Fatalf("queued thumbnail: %d", w.Code)
+	}
+}
+
+func TestWebRejectsMalformedIDsBeforeQueueLookup(t *testing.T) {
+	for _, path := range []string{"/images/not-an-id", "/images/not-an-id/thumb"} {
+		t.Run(path, func(t *testing.T) {
+			lookups := 0
+			q := fakeQueue{get: func(context.Context, string) (job.Status, error) {
+				lookups++
+				return job.Status{}, fs.ErrNotExist
+			}}
+			w := httptest.NewRecorder()
+			webHandler(q, fakeFiles{}, "web1", testLogger()).ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+			if w.Code != 400 || lookups != 0 {
+				t.Fatalf("GET %s: status=%d, queue lookups=%d; want 400 and no lookup", path, w.Code, lookups)
+			}
+		})
 	}
 }
 
