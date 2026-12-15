@@ -190,7 +190,58 @@ EOF
   return 0
 }
 
-echo "1..6"
+fails_when_only_the_exempt_overlay_is_present() {
+  local tmp kedgr out
+  tmp=$(mktemp -d)
+  kedgr="$tmp/kedgr"
+  make_fake_kedgr "$kedgr"
+  mkdir -p "$tmp/root/todo-dotnet/AppHost/.kedgr"
+  : >"$tmp/root/todo-dotnet/AppHost/.kedgr/kedgr.dev.yml"
+
+  set +e
+  out=$("$SCRIPT" "$kedgr" "$tmp/root" 2>&1)
+  status=$?
+  set -e
+  rm -rf "$tmp"
+
+  [ "$status" -ne 0 ] || return 1
+  grep -q 'skipped' <<<"$out" || return 1
+}
+
+fails_when_discovery_cannot_read_a_subtree() {
+  local tmp kedgr out
+  if [ "$(id -u)" -eq 0 ]; then
+    echo "# skip fails_when_discovery_cannot_read_a_subtree: running as root"
+    return 0
+  fi
+
+  tmp=$(mktemp -d)
+  kedgr="$tmp/kedgr"
+  make_fake_kedgr "$kedgr"
+  mkdir -p "$tmp/root/ok/.kedgr" "$tmp/root/secret/.kedgr"
+  : >"$tmp/root/ok/.kedgr/kedgr.yml"
+  : >"$tmp/root/ok/.kedgr/kedgr.dev.yml"
+  : >"$tmp/root/secret/.kedgr/kedgr.yml"
+  : >"$tmp/root/secret/.kedgr/kedgr.dev.yml"
+  chmod 000 "$tmp/root/secret"
+  if find "$tmp/root/secret" -type f >/dev/null 2>&1; then
+    chmod 755 "$tmp/root/secret" || true
+    rm -rf "$tmp"
+    echo "# skip fails_when_discovery_cannot_read_a_subtree: directory permissions are not enforced"
+    return 0
+  fi
+
+  set +e
+  out=$("$SCRIPT" "$kedgr" "$tmp/root" 2>&1)
+  status=$?
+  set -e
+  chmod 755 "$tmp/root/secret" || true
+  rm -rf "$tmp"
+
+  [ "$status" -ne 0 ]
+}
+
+echo "1..8"
 if [ ! -x "$SCRIPT" ] && [ ! -f "$SCRIPT" ]; then
   echo "FAIL  script missing: $SCRIPT"
   echo "# red: validate-manifests.sh does not exist yet"
@@ -203,6 +254,8 @@ run_case fails_on_a_warning fails_on_a_warning
 run_case skips_only_the_known_generated_base_folder skips_only_the_known_generated_base_folder
 run_case fails_on_an_unexpected_orphan_overlay fails_on_an_unexpected_orphan_overlay
 run_case validates_the_exempt_folder_once_it_has_a_base_file validates_the_exempt_folder_once_it_has_a_base_file
+run_case fails_when_only_the_exempt_overlay_is_present fails_when_only_the_exempt_overlay_is_present
+run_case fails_when_discovery_cannot_read_a_subtree fails_when_discovery_cannot_read_a_subtree
 
 echo "# $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
