@@ -1,0 +1,37 @@
+services:
+  otel:
+    image: otel/opentelemetry-collector:0.167.0
+    restart: unless-stopped
+    command: ["--config=/etc/otelcol/config.yaml"]
+    ports:
+      - "${OPS_ADDRESS}:4318:4318"
+    configs:
+      - source: otel_config
+        target: /etc/otelcol/config.yaml
+    networks:
+      - ops
+
+configs:
+  otel_config:
+    content: |
+      receivers:
+        otlp:
+          protocols:
+            http:
+              endpoint: 0.0.0.0:4318
+      exporters:
+        debug:
+          verbosity: detailed
+      service:
+        pipelines:
+          metrics:
+            receivers: [otlp]
+            exporters: [debug]
+          logs:
+            receivers: [otlp]
+            exporters: [debug]
+
+networks:
+  ops:
+    external: true
+    name: ${KEDGR_NETWORK}

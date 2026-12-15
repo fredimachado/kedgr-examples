@@ -1,0 +1,30 @@
+# Replace ops1 with your ops server's SSH destination and static private address.
+servers:
+  ops1:
+    ssh: ops@10.0.0.8
+    address: 10.0.0.8
+
+apps:
+  s3:
+    env:
+      plain:
+        OPS_ADDRESS: 10.0.0.8
+  alerts:
+    env:
+      plain:
+        OPS_ADDRESS: 10.0.0.8
+  otel:
+    env:
+      plain:
+        OPS_ADDRESS: 10.0.0.8
+
+alerts:
+  webhook:
+    url_secret: ALERT_WEBHOOK_URL
+    headers_secret: ALERT_WEBHOOK_HEADERS
+
+telemetry:
+  otlp_endpoint: http://10.0.0.8:4318
+
+# Uncomment when the todo stage environment is set up, then run: kedgr apply -e prod
+# peers: {todo: "http://10.0.0.7:7710"}

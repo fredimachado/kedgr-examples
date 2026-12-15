@@ -1,0 +1,28 @@
+# Ops project: self-hosted S3, alert receiver and OpenTelemetry collector.
+# The three shared secrets (S3_ROOT_ACCESS_KEY, S3_ROOT_SECRET_KEY, HOOK_TOKEN)
+# are generated on the operator's machine and stored with `kedgr secret set` so
+# other environments can share the same credentials; there is no `secrets:` block.
+project: ops
+min_version: 2.0.0
+
+registries:
+  ghcr.io:
+    username: fredimachado
+    password_secret: GHCR_TOKEN
+
+apps:
+  s3:
+    kind: compose
+    file: deploy/s3.yml
+    stateful: true
+    env:
+      secret: [S3_ROOT_ACCESS_KEY, S3_ROOT_SECRET_KEY]
+  alerts:
+    kind: compose
+    file: deploy/alerts.yml
+    env:
+      plain: { ALERTS_VERSION: v1.0.1 }
+      secret: [HOOK_TOKEN]
+  otel:
+    kind: compose
+    file: deploy/otel.yml

@@ -1,0 +1,36 @@
+services:
+  s3:
+    image: versity/versitygw:v1.12.0
+    restart: unless-stopped
+    command:
+      - --port
+      - ":9000"
+      - --region
+      - us-east-1
+      - --health
+      - /health
+      - --cert
+      - /certs/server.crt
+      - --key
+      - /certs/server.key
+      - posix
+      - /data
+    ports:
+      - "${OPS_ADDRESS}:9000:9000"
+    environment:
+      ROOT_ACCESS_KEY: ${S3_ROOT_ACCESS_KEY}
+      ROOT_SECRET_KEY: ${S3_ROOT_SECRET_KEY}
+    volumes:
+      - data:/data
+      # Host bind mount: deploying s3 requires an admin token.
+      - /etc/ops-s3/certs:/certs:ro
+    networks:
+      - ops
+
+volumes:
+  data:
+
+networks:
+  ops:
+    external: true
+    name: ${KEDGR_NETWORK}

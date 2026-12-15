@@ -42,7 +42,16 @@ jobs:
         run: go test -race ./...
       - name: Build image
         run: docker build -t ops-alerts-check ops/alerts
-      - name: Validate local Compose
+      - name: Validate Compose files
         env:
+          KEDGR_NETWORK: ops-prod
+          OPS_ADDRESS: 10.0.0.8
+          S3_ROOT_ACCESS_KEY: ci-only-access-key
+          S3_ROOT_SECRET_KEY: ci-only-secret-key
+          ALERTS_VERSION: v1.0.1
           HOOK_TOKEN: ci-only-token-123456
-        run: docker compose -f ops/compose.dev.yml config --quiet
+        run: |
+          docker compose -f ops/compose.dev.yml config --quiet
+          docker compose -f ops/.kedgr/deploy/s3.yml config --quiet
+          docker compose -f ops/.kedgr/deploy/alerts.yml config --quiet
+          docker compose -f ops/.kedgr/deploy/otel.yml config --quiet
