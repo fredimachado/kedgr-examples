@@ -1,3 +1,5 @@
 # Fixture images run by the private daemon inside the runner.
 pull registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373 registry:2
 build harness/server kx-server:local
+# F32: MinIO had no qualifying maintained Docker Hub tag; use the verified Versity release.
+pull versity/versitygw:v1.12.0@sha256:6c597c8e9f7aa4ea25ebc1c414349949d1b385a08eac84705e1ec2a876bb8158 versity/versitygw:v1.12.0

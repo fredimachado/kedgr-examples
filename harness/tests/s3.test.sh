@@ -53,13 +53,13 @@ test_backup_new_pair_refuses_two_new_payloads() { reject backup_new_pair '' $'x.
 test_backup_new_pair_refuses_a_lone_sidecar() { reject backup_new_pair '' x.json; }
 
 RUN='{"id":7,"size":32,"sha256":"abc","key":"x.tar.gz"}'
-BACKUP='{"format":"tar.gz","project":"p","environment":"e","backup":"daily","app":"api","volume":"data","docker_volume":"p-e-data","size":32,"sha256":"abc","started":"2026-12-15T00:00:00Z","finished":"2026-12-15T00:00:01Z","run_id":7,"changed_files":1}'
-STATE='{"format":"sealed","project":"p","environment":"e","schema_version":1,"key_id":"0123456789abcdef","size":32,"sha256":"abc","created":"2026-12-15T00:00:00Z"}'
+BACKUP='{"format":"berthy-volume-tar-gzip-1","project":"p","environment":"e","backup":"daily","app":"api","volume":"data","docker_volume":"p-e-data","size":32,"sha256":"abc","started":"2026-12-15T00:00:00Z","finished":"2026-12-15T00:00:01Z","run_id":7,"changed_files":1}'
+STATE='{"format":"berthy-state-sqlite-2","project":"p","environment":"e","schema_version":1,"key_id":"0123456789abcdef","size":32,"sha256":"abc","created":"2026-12-15T00:00:00Z"}'
 test_sidecar_check_accepts_an_application_backup() {
   need sidecar_check
   sidecar_check backup "$RUN" "$BACKUP" p e
   local sealed
-  sealed="$(jq '. + {key_id:"0123456789abcdef"}' <<< "$BACKUP")"
+  sealed="$(jq '. + {format:"berthy-volume-tar-gzip-sealed-1",key_id:"0123456789abcdef"}' <<< "$BACKUP")"
   sidecar_check backup "$(jq '.key="x.tar.gz.enc"' <<< "$RUN")" "$sealed" p e
 }
 test_sidecar_check_accepts_a_state_snapshot_without_run_id() {
@@ -81,25 +81,32 @@ test_sidecar_check_refuses_a_wrong_sha256() {
 }
 test_keys_fails_on_a_truncated_listing() {
   need s3_keys
-  curl() { printf '%s' '<ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>x</Key></Contents></ListBucketResult>'; }
+  printf '%s' '<ListBucketResult><KeyCount>1</KeyCount><IsTruncated>true</IsTruncated><Contents><Key>x</Key></Contents></ListBucketResult>' > "$TEST_ROOT/truncated.xml"
+  # shellcheck disable=SC2329 # s3_keys invokes this replacement request helper.
+  _s3_request() { cat "$TEST_ROOT/truncated.xml"; }
   reject s3_keys http://127.0.0.1:9000 bucket ''
 }
 test_issued_certificate_verifies_against_the_ca_for_its_ip() {
   need ca_make
   need ca_issue
+  # Git Bash otherwise rewrites OpenSSL's /CN= subject as a Windows path.
+  export MSYS2_ARG_CONV_EXCL='/CN='
   HOME="$TEST_ROOT/home"
   mkdir -p "$HOME"
   ca_make "$HOME/ca"
   ca_issue "$HOME/ca" fixture 127.0.0.1
   openssl verify -CAfile "$HOME/ca/ca.crt" "$HOME/ca/server.crt"
   openssl x509 -in "$HOME/ca/server.crt" -noout -checkip 127.0.0.1
-  [[ "$(stat -c %a "$HOME/ca/ca.key")" == 600 ]]
+  if [[ "$(uname -s)" == Linux ]]; then
+    [[ "$(stat -c %a "$HOME/ca/ca.key")" == 600 ]]
+  fi
 }
 trust_fake() {
   local active="$1"
   export TRUST_LOG="$TEST_ROOT/trust.log" TRUST_ACTIVE="$active"
   : > "$TRUST_LOG"
   d() { printf '%s\n' "$*" >> "$TRUST_LOG"; }
+  server_ip() { printf '127.0.0.1\n'; }
   server_root() {
     printf '%s\n' "$*" >> "$TRUST_LOG"
     if [[ "$*" == *'systemctl is-active --quiet kedgr' ]]; then return "$TRUST_ACTIVE"; fi
