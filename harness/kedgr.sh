@@ -22,23 +22,34 @@ _kedgr_read_version() {
 }
 
 # kedgr_fetch: install the checksum-verified released CLI at $HARNESS_HOME/kedgr
-# and export KEDGR on success (online + HARNESS_KEDGR_URL path).
+# and export KEDGR on success. Uses ${HARNESS_BUNDLE_ROOT:-/bundle} when present
+# without downloading anything; otherwise downloads from the public release.
 kedgr_fetch() {
   local home_dir="${HARNESS_HOME:-/harness/home}"
   local dest="$home_dir/kedgr"
+  local bundle_root="${HARNESS_BUNDLE_ROOT:-/bundle}"
   local entry ver fname want_sha
   entry="$(_kedgr_read_version)"
   read -r ver fname want_sha <<< "$entry"
 
   mkdir -p -- "$home_dir" || die "kedgr_fetch: failed to create directory $home_dir"
 
-  local url="${HARNESS_KEDGR_URL:-https://github.com/fredimachado/kedgr/releases/download/${ver}/${fname}}"
-  if ! curl -fsSL "$url" > "$dest"; then
-    rm -f -- "$dest"
-    die "kedgr_fetch: failed to download $fname from $url"
+  if [[ -d "$bundle_root" ]]; then
+    local src="$bundle_root/kedgr/$fname"
+    [[ -f "$src" ]] || die "kedgr_fetch: missing CLI binary in bundle: $src"
+    if ! cp -- "$src" "$dest"; then
+      rm -f -- "$dest"
+      die "kedgr_fetch: failed to copy $src to $dest"
+    fi
+  else
+    local url="${HARNESS_KEDGR_URL:-https://github.com/fredimachado/kedgr/releases/download/${ver}/${fname}}"
+    if ! curl -fsSL "$url" > "$dest"; then
+      rm -f -- "$dest"
+      die "kedgr_fetch: failed to download $fname from $url"
+    fi
   fi
   if [[ ! -f "$dest" ]]; then
-    die "kedgr_fetch: downloaded file missing at $dest"
+    die "kedgr_fetch: binary missing at $dest"
   fi
 
   local got_sha

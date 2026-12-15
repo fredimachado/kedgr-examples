@@ -2,7 +2,7 @@
 # shellcheck source-path=SCRIPTDIR
 set -euo pipefail
 
-SCENARIO="${1:?usage: inner.sh SCENARIO}"
+(( $# >= 1 )) || { echo "usage: inner.sh SCENARIO..." >&2; exit 2; }
 
 unset DOCKER_HOST DOCKER_CONTEXT
 export HOME=/harness/home
@@ -22,6 +22,12 @@ source /src/harness/manifest.sh
 # shellcheck source=./kedgr.sh
 source /src/harness/kedgr.sh
 
+if [[ "${HARNESS_SAVE:-0}" -eq 1 ]]; then
+  bundle_save /save "$@"
+  exit 0
+fi
+
+SCENARIO="$1"
 scenario_file=""
 if [[ -n "${HARNESS_SCENARIOS_DIR:-}" && -f "$HARNESS_SCENARIOS_DIR/$SCENARIO.sh" ]]; then
   scenario_file="$HARNESS_SCENARIOS_DIR/$SCENARIO.sh"

@@ -167,7 +167,82 @@ _images_execute_recipe() {
   esac
 }
 
-# fixture_image REF: ensure REF exists in the private daemon (online path).
+# _bundle_parse_index BUNDLE_DIR: validate index.tsv and emit "FILE<TAB>REF<TAB>SHA256".
+_bundle_parse_index() {
+  local bdir="${1:?usage: _bundle_parse_index BUNDLE_DIR}"
+  local idx="$bdir/index.tsv"
+  [[ -f "$idx" ]] || die "bundle: missing index file: $idx"
+
+  local -A seen_refs=()
+  local lineno=0 line file ref sha extra
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    lineno=$((lineno + 1))
+    line="${line%$'\r'}"
+    [[ -z "$line" ]] && continue
+    IFS=$'\t' read -r file ref sha extra <<< "$line"
+    if [[ -n "${extra:-}" || -z "$file" || -z "$ref" || -z "$sha" ]]; then
+      die "bundle: malformed row in $idx:$lineno: $line"
+    fi
+    if [[ ! "$file" =~ ^[A-Za-z0-9._-]+\.tar$ || "$file" == "." || "$file" == ".." ]]; then
+      die "bundle: invalid archive file name in $idx:$lineno: $file"
+    fi
+    if [[ "$ref" == *[[:space:]]* || "$ref" != *:* || "$ref" == *: || "$ref" == *@* ]]; then
+      die "bundle: invalid reference in $idx:$lineno: $ref"
+    fi
+    if [[ ! "$sha" =~ ^[0-9a-f]{64}$ ]]; then
+      die "bundle: invalid sha256 in $idx:$lineno: $sha"
+    fi
+    if [[ -n "${seen_refs[$ref]:-}" ]]; then
+      if [[ "${seen_refs[$ref]}" != "${file}"$'\t'"${sha}" ]]; then
+        die "bundle: conflicting index rows for '$ref' in $idx:$lineno"
+      fi
+      continue
+    fi
+    seen_refs["$ref"]="${file}"$'\t'"${sha}"
+    printf '%s\t%s\t%s\n' "$file" "$ref" "$sha"
+  done < "$idx"
+}
+
+# _bundle_verify_ref BUNDLE_DIR REF: verify archive exists and matches index.tsv sha256.
+# Prints the verified tar path. Dies naming REF on missing entry, missing file, or hash mismatch.
+_bundle_verify_ref() {
+  local bdir="$1" ref="$2"
+  local parsed
+  parsed="$(_bundle_parse_index "$bdir")"
+
+  local found=0 file entry_ref sha
+  while IFS=$'\t' read -r file entry_ref sha; do
+    [[ -z "$file" ]] && continue
+    if [[ "$entry_ref" == "$ref" ]]; then
+      found=1
+      break
+    fi
+  done <<< "$parsed"
+
+  if (( found == 0 )); then
+    die "bundle: missing image in $bdir/index.tsv: $ref"
+  fi
+  local tar_path="$bdir/$file"
+  [[ -f "$tar_path" ]] || die "bundle: missing archive $file for $ref"
+
+  local got_sha
+  got_sha="$(sha256sum "$tar_path" | awk '{print $1}')"
+  if [[ "$got_sha" != "$sha" ]]; then
+    die "bundle: SHA-256 mismatch for $ref ($file: got $got_sha, want $sha)"
+  fi
+  printf '%s\n' "$tar_path"
+}
+
+# _bundle_load_ref BUNDLE_DIR REF: verify tar sha256, docker load, require REF tag present.
+_bundle_load_ref() {
+  local bdir="$1" ref="$2"
+  local tar_path
+  tar_path="$(_bundle_verify_ref "$bdir" "$ref")"
+  d load -i "$tar_path" >&2
+  d image inspect "$ref" >/dev/null 2>&1 || die "bundle: expected local tag '$ref' not present after loading $tar_path"
+}
+
+# fixture_image REF: ensure REF exists in the private daemon.
 fixture_image() {
   local ref="${1:?usage: fixture_image REF}"
   if d image inspect "$ref" >/dev/null 2>&1; then
@@ -188,7 +263,6 @@ fixture_image() {
     target="${fields[2]}"
     if [[ "$target" == "$ref" ]]; then
       found=1
-      _images_execute_recipe "$verb" "$src" "$ref" "${fields[@]:3}"
       break
     fi
   done <<< "$parsed"
@@ -196,6 +270,14 @@ fixture_image() {
   if (( found == 0 )); then
     die "fixture_image: no entry in $fixture_file for $ref"
   fi
+
+  local bundle_root="${HARNESS_BUNDLE_ROOT:-/bundle}"
+  if [[ -d "$bundle_root" ]]; then
+    _bundle_load_ref "$bundle_root" "$ref"
+    return 0
+  fi
+
+  _images_execute_recipe "$verb" "$src" "$ref" "${fields[@]:3}"
   d image inspect "$ref" >/dev/null 2>&1 || die "fixture_image: image not present after loading $ref"
 }
 
@@ -221,6 +303,23 @@ registry_start() {
   wait_until 30 "run registry at $REG" _registry_ping
 }
 
+# _resolve_scenario_file SCENARIO: locate SCENARIO.sh using H1's override order.
+_resolve_scenario_file() {
+  local scenario="$1"
+  if [[ "$scenario" == *.lib || "$scenario" == *.lib.sh || "$scenario" == */* || "$scenario" == *".."* ]]; then
+    die "invalid scenario name: $scenario"
+  fi
+  if [[ -n "${HARNESS_SCENARIOS_DIR:-}" && -f "$HARNESS_SCENARIOS_DIR/$scenario.sh" ]]; then
+    printf '%s\n' "$HARNESS_SCENARIOS_DIR/$scenario.sh"
+    return 0
+  fi
+  if [[ -f "$_IMAGES_LIB_DIR/scenarios/$scenario.sh" ]]; then
+    printf '%s\n' "$_IMAGES_LIB_DIR/scenarios/$scenario.sh"
+    return 0
+  fi
+  die "unknown scenario: $scenario"
+}
+
 # _resolve_images_file SCENARIO: locate sibling .images using H1's override order.
 _resolve_images_file() {
   local scenario="$1"
@@ -239,16 +338,55 @@ _resolve_images_file() {
 }
 
 # images_ready SCENARIO: prepare the run registry and push every image listed for SCENARIO.
+# With /bundle mounted, validates the whole selection (required fixtures + scenario images)
+# including every tar checksum before any docker load.
 images_ready() {
   local scenario="${1:?usage: images_ready SCENARIO}"
   local images_file parsed
   images_file="$(_resolve_images_file "$scenario")"
   parsed="$(parse_images_file "$images_file")"
 
-  registry_start
-
+  local bundle_root="${HARNESS_BUNDLE_ROOT:-/bundle}"
   local line verb src target name tag
   local -a fields=()
+
+  if [[ -d "$bundle_root" ]]; then
+    # Pre-validate index.tsv, required fixture images, and all scenario images
+    # (including tar sha256) before any load or registry start.
+    _bundle_parse_index "$bundle_root" >/dev/null
+    local fixtures_parsed
+    fixtures_parsed="$(parse_images_file "$_IMAGES_LIB_DIR/fixture.images")"
+    while IFS= read -r line; do
+      [[ -z "$line" ]] && continue
+      IFS=$'\t' read -r -a fields <<< "$line"
+      _bundle_verify_ref "$bundle_root" "${fields[2]}" >/dev/null
+    done <<< "$fixtures_parsed"
+    while IFS= read -r line; do
+      [[ -z "$line" ]] && continue
+      IFS=$'\t' read -r -a fields <<< "$line"
+      _bundle_verify_ref "$bundle_root" "${fields[2]}" >/dev/null
+    done <<< "$parsed"
+
+    registry_start
+
+    while IFS= read -r line; do
+      [[ -z "$line" ]] && continue
+      IFS=$'\t' read -r -a fields <<< "$line"
+      target="${fields[2]}"
+
+      _bundle_load_ref "$bundle_root" "$target"
+      d tag "$target" "$REG/$target"
+      d push "$REG/$target" >&2
+
+      name="${target%:*}"
+      tag="${target##*:}"
+      registry_has "$name" "$tag" || die "images_ready: registry missing $target after push"
+    done <<< "$parsed"
+    return 0
+  fi
+
+  registry_start
+
   while IFS= read -r line; do
     [[ -z "$line" ]] && continue
     IFS=$'\t' read -r -a fields <<< "$line"
@@ -263,4 +401,79 @@ images_ready() {
     tag="${target##*:}"
     registry_has "$name" "$tag" || die "images_ready: registry missing $target after push"
   done <<< "$parsed"
+}
+
+# bundle_save OUT SCENARIO...: save mode only (inside the runner's private daemon).
+# Fetches the verified CLI to OUT/kedgr, builds/pulls fixture.images + union of
+# each scenario's .images, docker-saves one tar per distinct target, writes index.tsv last.
+bundle_save() {
+  local out="${1:?usage: bundle_save OUT SCENARIO...}"
+  shift
+  (( $# >= 1 )) || die "bundle_save: at least one scenario is required"
+  [[ -d "$out" ]] || die "bundle_save: output directory does not exist: $out"
+
+  local -a images_files=("$_IMAGES_LIB_DIR/fixture.images")
+  local scen scen_path scen_dir sibling
+  for scen in "$@"; do
+    scen_path="$(_resolve_scenario_file "$scen")"
+    scen_dir="$(dirname "$scen_path")"
+    sibling="$scen_dir/$scen.images"
+    if [[ -f "$sibling" ]]; then
+      images_files+=("$sibling")
+    elif [[ "$scen_dir" == "$_IMAGES_LIB_DIR/scenarios" && "$scen" != "noop" ]]; then
+      die "bundle_save: missing images file for example scenario '$scen': $sibling"
+    fi
+  done
+
+  local -A all_recipes=()
+  local -a all_targets=()
+  local img_file parsed line target
+  local -a fields=()
+  for img_file in "${images_files[@]}"; do
+    parsed="$(parse_images_file "$img_file")"
+    while IFS= read -r line; do
+      [[ -z "$line" ]] && continue
+      IFS=$'\t' read -r -a fields <<< "$line"
+      target="${fields[2]}"
+      if [[ -n "${all_recipes[$target]:-}" ]]; then
+        if [[ "${all_recipes[$target]}" != "$line" ]]; then
+          die "bundle_save: conflicting recipes for target '$target'"
+        fi
+        continue
+      fi
+      all_recipes["$target"]="$line"
+      all_targets+=("$target")
+    done <<< "$parsed"
+  done
+
+  # Fetch verified CLI and copy to OUT/kedgr/<filename>.
+  kedgr_fetch
+  local entry fname want_sha got_sha
+  entry="$(_kedgr_read_version)"
+  read -r _ fname want_sha <<< "$entry"
+  mkdir -p "$out/kedgr"
+  chmod 755 "$out/kedgr"
+  cp -- "$KEDGR" "$out/kedgr/$fname"
+  chmod 644 "$out/kedgr/$fname"
+  got_sha="$(sha256sum "$out/kedgr/$fname" | awk '{print $1}')"
+  [[ "$got_sha" == "$want_sha" ]] || die "bundle_save: copied CLI checksum mismatch for $fname"
+
+  local tmp_idx="$out/.index.tsv.tmp"
+  : > "$tmp_idx"
+  local idx=0 verb src tar_file tar_sha
+  for target in "${all_targets[@]}"; do
+    idx=$((idx + 1))
+    IFS=$'\t' read -r -a fields <<< "${all_recipes[$target]}"
+    verb="${fields[0]}"
+    src="${fields[1]}"
+    _images_execute_recipe "$verb" "$src" "$target" "${fields[@]:3}"
+    tar_file="${idx}.tar"
+    d save -o "$out/$tar_file" "$target"
+    chmod 644 "$out/$tar_file"
+    tar_sha="$(sha256sum "$out/$tar_file" | awk '{print $1}')"
+    printf '%s\t%s\t%s\n' "$tar_file" "$target" "$tar_sha" >> "$tmp_idx"
+  done
+
+  chmod 644 "$tmp_idx"
+  mv -f -- "$tmp_idx" "$out/index.tsv"
 }

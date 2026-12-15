@@ -252,6 +252,9 @@ run_claim() {
   if [[ -n "${HARNESS_BUNDLE_DIR:-}" ]]; then
     mount_args+=(-v "$(host_path "$HARNESS_BUNDLE_DIR"):/bundle:ro")
   fi
+  if [[ -n "${HARNESS_SAVE_DIR:-}" ]]; then
+    mount_args+=(-v "$(host_path "$HARNESS_SAVE_DIR"):/save")
+  fi
   if [[ -n "${HARNESS_SCENARIOS_DIR:-}" ]]; then
     mount_args+=(-v "$(host_path "$HARNESS_SCENARIOS_DIR"):/scenarios-extra:ro")
   fi
@@ -568,6 +571,9 @@ run_exec() {
   if [[ -n "${HARNESS_SCENARIOS_DIR:-}" ]]; then
     env_args+=(-e HARNESS_SCENARIOS_DIR=/scenarios-extra)
   fi
+  if [[ "${HARNESS_SAVE:-0}" -eq 1 ]]; then
+    env_args+=(-e HARNESS_SAVE=1)
+  fi
   d exec "${env_args[@]}" "$RUN_CID" "$@"
 }
 
@@ -609,6 +615,11 @@ _wait_for_private_dockerd() {
 run_one() {
   local image_id="$1" scenario="$2"
   local pre_run_id="${3:-}" pre_token="${4:-}" pre_run_dir="${5:-}"
+  local -a extra_scenarios=()
+  if (( $# > 5 )); then
+    shift 5
+    extra_scenarios=("$@")
+  fi
   RUN_OWNED_DIR=""
   RUN_CID=""
   RUN_CREATE_PID=""
@@ -646,7 +657,7 @@ run_one() {
     exit 143
   fi
 
-  run_exec bash /src/harness/inner.sh "$scenario" &
+  run_exec bash /src/harness/inner.sh "$scenario" "${extra_scenarios[@]}" &
   RUN_ACTIVE_PID=$!
   if [[ "$CHILD_CANCELLED" -ne 0 ]]; then
     kill -TERM "$RUN_ACTIVE_PID" 2>/dev/null || true
