@@ -319,8 +319,9 @@ secrets; curl reads its credentials from stdin too.
    ```
 
 3. **Set up stage and keep its encryption key.** Run the remaining todo
-   commands from `todo`. The setup report contains an admin token, so create
-   it with private permissions:
+   commands from `todo`. Disable credential-store persistence for this setup
+   command so its JSON report includes the token read below. Create the report
+   with private permissions:
 
    ```bash
    cd todo
@@ -330,7 +331,7 @@ secrets; curl reads its credentials from stdin too.
    kedgr config validate -e prod
    SETUP_REPORT=$(mktemp)
    chmod 600 "$SETUP_REPORT"
-   kedgr setup --project todo -e stage --server stage1 --json > "$SETUP_REPORT"
+   KEDGR_TOKEN_STORE=none kedgr setup --project todo -e stage --server stage1 --json > "$SETUP_REPORT"
    KEDGR_TODO_STAGE_TOKEN=$(jq -er '.token' "$SETUP_REPORT")
    export KEDGR_TODO_STAGE_TOKEN
    KEY_FILE=$(jq -er '.key_copy' "$SETUP_REPORT")
