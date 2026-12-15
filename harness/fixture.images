@@ -1,0 +1,3 @@
+# Fixture images run by the private daemon inside the runner.
+pull registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373 registry:2
+build harness/server kx-server:local
