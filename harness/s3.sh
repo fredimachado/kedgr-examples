@@ -15,27 +15,39 @@ s3_start() {
   wait_until 30 'fixture S3' curl -fsS --max-time 5 "$S3_ENDPOINT/health" >/dev/null
 }
 
-_s3_request() {
-  local want="$1" body code
-  shift
+_s3_request() (
+  local want="$1" expected_range="$2" body="" headers="" code
+  shift 2
+  trap 'rm -f -- "$body" "$headers"' EXIT
   body="$(mktemp "$HOME/s3-response.XXXXXX")" || die 'S3: cannot create response file'
+  headers="$(mktemp "$HOME/s3-headers.XXXXXX")" || die 'S3: cannot create headers file'
   local -a tls=()
   [[ -n "${S3_CACERT:-}" ]] && tls=(--cacert "$S3_CACERT")
   if ! code="$(curl -sS --max-time 30 --aws-sigv4 "aws:amz:${S3_REGION:-us-east-1}:s3" \
     --user "${S3_ACCESS_KEY:?S3_ACCESS_KEY is not set}:${S3_SECRET_KEY:?S3_SECRET_KEY is not set}" \
-    "${tls[@]}" -o "$body" -w '%{http_code}' "$@")"; then
-    rm -f -- "$body"
+    "${tls[@]}" -o "$body" -D "$headers" -w '%{http_code}' "$@")"; then
     die 'S3: request failed'
   fi
   if [[ " $want " != *" $code "* ]]; then
-    rm -f -- "$body"
     die "S3: unexpected HTTP status $code (expected $want)"
   fi
-  local rc=0
-  cat -- "$body" || rc=$?
-  rm -f -- "$body"
-  return "$rc"
-}
+  if [[ -n "$expected_range" ]]; then
+    local content_range total first="${expected_range%-*}" last="${expected_range#*-}"
+    content_range="$(awk '
+      /^HTTP\// { count=0; value="" }
+      tolower($0) ~ /^content-range[[:space:]]*:/ {
+        count++; value=$0; sub(/^[^:]*:[[:space:]]*/, "", value); sub(/[[:space:]]*$/, "", value)
+      }
+      END { if (count != 1) exit 1; print value }
+    ' "$headers")" || die 's3_get: missing or duplicate Content-Range'
+    [[ "$content_range" =~ ^bytes\ $first-$last/([0-9]+)$ ]] || die 's3_get: mismatched Content-Range'
+    total="${BASH_REMATCH[1]}"
+    [[ "${#total}" -le 18 ]] && (( 10#$total > last )) || die 's3_get: invalid Content-Range total'
+    [[ "$(wc -c < "$body")" -eq $((last - first + 1)) ]] || die 's3_get: wrong range byte count'
+  fi
+  # Status, headers and length are checked before exposing any object bytes.
+  cat -- "$body"
+)
 
 s3_make_bucket() {
   local endpoint="$1" name="$2" region="${S3_REGION:-us-east-1}"
@@ -46,7 +58,7 @@ s3_make_bucket() {
     [[ "$region" =~ ^[a-z0-9-]+$ ]] || die 'S3: invalid region'
     data=(--data-binary "<CreateBucketConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><LocationConstraint>$region</LocationConstraint></CreateBucketConfiguration>")
   fi
-  _s3_request 200 -X PUT "${data[@]}" "$endpoint/$name" >/dev/null
+  _s3_request 200 '' -X PUT "${data[@]}" "$endpoint/$name" >/dev/null
 }
 
 _s3_parse_keys() {
@@ -70,20 +82,26 @@ _s3_parse_keys() {
 s3_keys() {
   local xml
   # F32: signed GETs must include the empty-payload hash, also on older curl.
-  xml="$(_s3_request 200 -H 'x-amz-content-sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855' \
+  xml="$(_s3_request 200 '' -H 'x-amz-content-sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855' \
     --get --data-urlencode list-type=2 --data-urlencode "prefix=$3" "$1/$2")" || return 1
   _s3_parse_keys <<< "$xml"
 }
 
 s3_get() {
-  local endpoint="$1" bucket="$2" key="$3" encoded
+  local endpoint="$1" bucket="$2" key="$3" encoded want=200 expected_range="" first last
   local -a range=()
   if [[ -n "${4:-}" ]]; then
-    [[ "$4" =~ ^[0-9]+-[0-9]+$ ]] || die 's3_get: invalid range'
-    range=(-H "Range: bytes=$4")
+    [[ "$4" =~ ^([0-9]+)-([0-9]+)$ ]] || die 's3_get: invalid range'
+    first="${BASH_REMATCH[1]}" last="${BASH_REMATCH[2]}"
+    [[ "${#first}" -le 18 && "${#last}" -le 18 ]] || die 's3_get: range exceeds integer bounds'
+    first=$((10#$first)); last=$((10#$last))
+    (( last >= first )) || die 's3_get: reversed range'
+    expected_range="$first-$last"
+    want=206
+    range=(-H "Range: bytes=$expected_range")
   fi
   encoded="$(jq -rn --arg key "$key" '$key | split("/") | map(@uri) | join("/")')" || die 's3_get: invalid key'
-  _s3_request '200 206' -H 'x-amz-content-sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855' \
+  _s3_request "$want" "$expected_range" -H 'x-amz-content-sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855' \
     "${range[@]}" "$endpoint/$bucket/$encoded"
 }
 
