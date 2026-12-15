@@ -255,7 +255,7 @@ the `kedgr` CLI on your machine.
    ssh -L 8080:127.0.0.1:8080 ops@10.0.0.5
    # on the server:
    docker run -d --name todo-peek --network todo-dev -p 127.0.0.1:8080:8080 \
-     alpine/socat TCP-LISTEN:8080,fork,reachable TCP:api-web:8080
+     alpine/socat TCP-LISTEN:8080,fork,reuseaddr TCP:api-web:8080
    # then open http://localhost:8080 on your machine; when done:
    docker rm -f todo-peek
    ```
