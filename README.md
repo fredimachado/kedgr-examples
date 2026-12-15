@@ -21,16 +21,18 @@ two servers needs, written as an inventory for
 - `.github/workflows/ci.yml` runs on every push and pull request: `gofmt`,
   `go vet`, the tests (with Postgres 17 and Redis 7 as services), a Docker
   build for `linux/amd64` and `linux/arm64`, and a check of the Compose files.
-- `.github/workflows/release.yml` runs on every push to `main` that is not only
-  Markdown. It calls the CI workflow first. When that passes, it publishes
+- `.github/workflows/manifests.yml` downloads the released Kedgr CLI and
+  validates every example overlay with `scripts/validate-manifests.sh`.
+- `.github/workflows/release.yml` runs on every push to `main` that changes
+  the todo app or its release workflows (Markdown alone does not). It calls
+  the CI workflow first. When that passes, it publishes
   `ghcr.io/fredimachado/todo-api` as `v1.0.N` (`N` is the workflow run number),
   `latest` and `sha-<commit>`, tags the commit `v1.0.N` and creates a GitHub
   release with the image digest and the `kedgr deploy` commands.
 
-To validate the Todo manifests locally, install the
+To validate every example manifest locally, install the
 [Kedgr CLI](https://github.com/fredimachado/kedgr/releases) and run
-`kedgr config validate -e dev --manifest-dir todo/.kedgr`, then repeat
-with `-e prod`.
+`scripts/validate-manifests.sh "$(command -v kedgr)"`.
 
 For the user guide, see the
 [Kedgr repository](https://github.com/fredimachado/kedgr/blob/main/docs/user-guide.md).

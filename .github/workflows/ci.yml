@@ -152,12 +152,6 @@ jobs:
           docker compose -f todo/.kedgr/deploy/postgres.yml config --quiet
           docker compose -f todo/.kedgr/deploy/redis.yml config --quiet
 
-  # The Kedgr manifests are checked with `kedgr config validate`, which needs
-  # the kedgr CLI. This workflow does not install it, so that check is not run
-  # here. Run it on your machine before you push a manifest change:
-  #   kedgr config validate -e dev  --manifest-dir todo/.kedgr
-  #   kedgr config validate -e prod --manifest-dir todo/.kedgr
-
   lint-actions:
     name: GitHub Actions audit
     runs-on: ubuntu-latest
