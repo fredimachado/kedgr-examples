@@ -101,10 +101,10 @@ The integration tests drop and recreate the todo tables: use a throwaway databas
 
 ## Versions and releases
 
-Every push to `main` that changes something other than Markdown runs the tests
-and, when they pass, publishes a release named **`v1.0.N`**, where `N` is the
-number of that run of the Release workflow (`v1.0.1`, `v1.0.2`, ...). Nobody
-tags by hand. The workflow:
+Every push to `main` that changes `todo/**` or the release/CI workflows (and
+is not only Markdown) runs the tests and, when they pass, publishes a release
+named **`v1.0.N`**, where `N` is the number of that run of the Release workflow
+(`v1.0.1`, `v1.0.2`, ...). Nobody tags by hand. The workflow:
 
 - builds the image for `linux/amd64` and `linux/arm64` and pushes
   `ghcr.io/fredimachado/todo-api` with the tags `v1.0.N`, `latest` and
@@ -255,7 +255,7 @@ the `kedgr` CLI on your machine.
    ssh -L 8080:127.0.0.1:8080 ops@10.0.0.5
    # on the server:
    docker run -d --name todo-peek --network todo-dev -p 127.0.0.1:8080:8080 \
-     alpine/socat TCP-LISTEN:8080,fork,reachable TCP:api-web:8080
+     alpine/socat TCP-LISTEN:8080,fork,reuseaddr TCP:api-web:8080
    # then open http://localhost:8080 on your machine; when done:
    docker rm -f todo-peek
    ```

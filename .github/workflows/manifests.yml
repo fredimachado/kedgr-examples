@@ -1,0 +1,39 @@
+name: manifests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: manifests-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  KEDGR_VERSION: v3.0.0
+  KEDGR_SHA256: 65181af9be4172265d69ee92190f8759a980f4cca6f0c3699403bd40bb4f551a
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the released kedgr CLI
+        run: |
+          curl -fsSL -o kedgr \
+            "https://github.com/fredimachado/kedgr/releases/download/${KEDGR_VERSION}/kedgr-linux-amd64"
+          echo "${KEDGR_SHA256}  kedgr" | sha256sum -c -
+          chmod +x kedgr
+
+      - name: Test the validator
+        run: scripts/validate-manifests.test.sh
+
+      - name: Validate every manifest
+        run: scripts/validate-manifests.sh ./kedgr

@@ -1,6 +1,7 @@
 name: Release
 
-# Every push to main that passes the checks publishes a version, v1.0.<run number>:
+# Every push to main that touches todo/** or this workflow / ci.yml (and is not
+# only Markdown) and that passes the checks publishes a version, v1.0.<run number>:
 # the image ghcr.io/fredimachado/todo-api, a git tag on the built commit and a
 # GitHub release whose notes carry the image digest and the deploy commands.
 # On a protected environment the agent admits that digest; paste the digest
@@ -16,8 +17,11 @@ on:
   push:
     branches:
       - main
-    paths-ignore:
-      - "**.md"
+    paths:
+      - "todo/**"
+      - ".github/workflows/release.yml"
+      - ".github/workflows/ci.yml"
+      - "!**.md"
   workflow_dispatch:
 
 permissions:
