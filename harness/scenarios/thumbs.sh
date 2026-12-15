@@ -45,7 +45,7 @@ _thumbs_check_local_health() {
   [[ -n "$srv" && -n "$cid" ]] || die "$label: missing server or container ID"
   st=$(server_root "$srv" docker inspect --format '{{.State.Running}}:{{.State.Health.Status}}' "$cid") \
     || die "$label: docker inspect failed on $srv for $cid"
-  st=$(_thumbs_single_line "$label health" "$st")
+  st=$(_thumbs_single_line "$label health" "$st") || die "$label: invalid health value"
   expect_eq "$label ($srv:${cid:0:12})" "true:healthy" "$st"
 }
 
@@ -147,7 +147,20 @@ expect_eq "step 4: deploy redis succeeded" "succeeded" "$(jq -r '.state // empty
 media_v1=$(deploy_image thumbs prod "$DIR" media v1) || die "deploy media v1 failed"
 expect_eq "step 4: deploy media v1 succeeded" "succeeded" "$(jq -r '.state // empty' <<<"$media_v1")"
 
+_thumbs_assert_constraint() {
+  local svc="$1" want="$2" constraints
+  constraints=$(server_root web1 docker service inspect --format '{{json .Spec.TaskTemplate.Placement.Constraints}}' "$svc") \
+    || die "T-b: constraint inspection failed for $svc"
+  [[ -n "$constraints" ]] || die "T-b: empty constraint inspection for $svc"
+  jq -e 'type == "array" and length > 0' <<<"$constraints" >/dev/null \
+    || die "T-b: no placement constraints for $svc: $constraints"
+  expect_eq "T-b: $svc requires $want" "true" \
+    "$(jq --arg want "$want" 'index($want) != null' <<<"$constraints")"
+}
+
 # Step 5: T-b placement, replica counts by role/server, local health, worker uptime, volume locality.
+_thumbs_assert_constraint thumbs-prod-media-worker node.labels.tier==worker
+_thumbs_assert_constraint thumbs-prod-media-files node.labels.kedgr.server==web1
 ps_v1=$(k_env thumbs prod ps --json) || die "ps --json failed after v1 deploy"
 
 expect_eq "T-b: web has 2 running replicas on web1" "2" \
@@ -172,11 +185,11 @@ done < <(jq -r '.[] | select(.app_key == "media") | .roles[] | select(.name == "
 expect_eq "T-b: checked local health of all 4 web replicas" "4" "$checked_web_v1"
 
 files_cid=$(jq -r '.[] | select(.app_key == "media") | .roles[] | select(.name == "files") | .replicas[] | select(.state == "running") | .container_id' <<<"$ps_v1")
-files_cid=$(_thumbs_single_line "files container ID" "$files_cid")
+files_cid=$(_thumbs_single_line "files container ID" "$files_cid") || die "invalid files container ID"
 _thumbs_check_local_health "T-b: files local health" web1 "$files_cid"
 
 redis_cid=$(jq -r '.[] | select(.app_key == "redis") | .roles[].replicas[] | select(.state == "running") | .container_id' <<<"$ps_v1")
-redis_cid=$(_thumbs_single_line "redis container ID" "$redis_cid")
+redis_cid=$(_thumbs_single_line "redis container ID" "$redis_cid") || die "invalid redis container ID"
 _thumbs_check_local_health "T-b: redis local health" web1 "$redis_cid"
 
 checked_worker_v1=0
@@ -255,7 +268,7 @@ _thumbs_assert_order() {
   local svc="$1" want="$2" got
   got=$(server_ssh web1 "docker service inspect --format '{{.Spec.UpdateConfig.Order}}' '$svc'") \
     || die "docker service inspect failed for $svc"
-  got=$(_thumbs_single_line "$svc update order" "$got")
+  got=$(_thumbs_single_line "$svc update order" "$got") || die "invalid update order for $svc"
   expect_eq "T-d: $svc update order is $want" "$want" "$got"
 }
 _thumbs_assert_order thumbs-prod-media-files stop-first
@@ -285,9 +298,17 @@ expect_code "T-e: drain web2 exits 0" 0 "$drain2_rc" "$drain2_out"
 expect_contains "T-e: drain web2 prints moved-tasks-ready text" "$drain2_out" \
   "drained web2; every moved task is ready elsewhere"
 
-ps_drained=$(k_env thumbs prod ps --json) || die "ps --json after drain failed"
+ps_drained=$(complete_listing k_env thumbs prod ps --json) || die "complete ps --json after drain failed"
 expect_eq "T-e: no running replica remains on web2 after drain" "0" \
   "$(jq '[.[].roles[].replicas[] | select(.state == "running" and .server == "web2")] | length' <<<"$ps_drained")"
+for role in web worker files; do
+  want=2
+  [[ "$role" != files ]] || want=1
+  expect_eq "T-e: $role has $want running replicas on web1 after drain" "$want" \
+    "$(jq --arg role "$role" '[.[] | select(.app_key == "media") | .roles[] | select(.name == $role) | .replicas[] | select(.state == "running" and .server == "web1")] | length' <<<"$ps_drained")"
+done
+expect_eq "T-e: redis has 1 running replica on web1 after drain" "1" \
+  "$(jq '[.[] | select(.app_key == "redis") | .roles[].replicas[] | select(.state == "running" and .server == "web1")] | length' <<<"$ps_drained")"
 
 srv_drained=$(k_env thumbs prod server list --json) || die "server list after drain failed"
 expect_eq "T-e: server list reports web2 availability drain" "drain" \
@@ -391,14 +412,14 @@ expect_code "T-g: kedgr restore into thumbs-restore succeeded" 0 0 ""
 
 restore_mp=$(server_root web1 docker volume inspect --format '{{.Mountpoint}}' thumbs-restore) \
   || die "inspect thumbs-restore mountpoint failed"
-restore_mp=$(_thumbs_single_line "thumbs-restore mountpoint" "$restore_mp")
+restore_mp=$(_thumbs_single_line "thumbs-restore mountpoint" "$restore_mp") || die "invalid restore mountpoint"
 restored_sha=$(server_root web1 sha256sum "$restore_mp/${upload_id}.original" | awk '{print $1}') \
   || die "sha256sum of restored original failed"
 expect_eq "T-g: restored original matches uploaded sha256" "$sample_sha" "$restored_sha"
 
 vol_created_before=$(server_root web1 docker volume inspect --format '{{.CreatedAt}}' thumbs-prod_files) \
   || die "inspect thumbs-prod_files CreatedAt before refused restore failed"
-vol_created_before=$(_thumbs_single_line "thumbs-prod_files CreatedAt before" "$vol_created_before")
+vol_created_before=$(_thumbs_single_line "thumbs-prod_files CreatedAt before" "$vol_created_before") || die "invalid CreatedAt before refused restore"
 
 live_rc=0
 live_out=""
@@ -413,7 +434,7 @@ expect_contains "restore refusal: error names existing volume" "$live_out" \
 
 vol_created_after=$(server_root web1 docker volume inspect --format '{{.CreatedAt}}' thumbs-prod_files) \
   || die "inspect thumbs-prod_files CreatedAt after refused restore failed"
-vol_created_after=$(_thumbs_single_line "thumbs-prod_files CreatedAt after" "$vol_created_after")
+vol_created_after=$(_thumbs_single_line "thumbs-prod_files CreatedAt after" "$vol_created_after") || die "invalid CreatedAt after refused restore"
 expect_eq "restore refusal: thumbs-prod_files CreatedAt unchanged" "$vol_created_before" "$vol_created_after"
 
 _thumbs_cleanup
