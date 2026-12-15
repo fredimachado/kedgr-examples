@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# Fixture server lifecycle inside the run's private Docker daemon.
+
+SERVERS_NETWORK="${SERVERS_NETWORK:-servers}"
+SERVERS_SUBNET="${SERVERS_SUBNET:-172.26.0.0/24}"
+HARNESS_HOME="${HARNESS_HOME:-/harness/home}"
+HARNESS_SERVER_IMAGE="${HARNESS_SERVER_IMAGE:-kx-server:local}"
+
+ssh_home_init() {
+  mkdir -p "$HARNESS_HOME/.ssh" "$HARNESS_HOME/bin"
+  chmod 700 "$HARNESS_HOME/.ssh"
+  if [[ ! -f "$HARNESS_HOME/.ssh/id_ed25519" ]]; then
+    ssh-keygen -q -t ed25519 -N '' -C harness -f "$HARNESS_HOME/.ssh/id_ed25519"
+  fi
+  touch "$HARNESS_HOME/.ssh/config" "$HARNESS_HOME/.ssh/known_hosts"
+  chmod 600 "$HARNESS_HOME/.ssh/config"
+
+  local tool
+  for tool in ssh scp; do
+    printf '#!/bin/sh\nexec /usr/bin/%s -F "%s/.ssh/config" "$@"\n' "$tool" "$HARNESS_HOME" \
+      > "$HARNESS_HOME/bin/$tool"
+    chmod 755 "$HARNESS_HOME/bin/$tool"
+  done
+
+  local docker_dir=""
+  if command -v docker >/dev/null 2>&1; then
+    docker_dir="$(dirname "$(command -v docker)")"
+  fi
+  if [[ -n "$docker_dir" ]]; then
+    export PATH="$HARNESS_HOME/bin:$docker_dir:/usr/bin:/bin"
+  else
+    export PATH="$HARNESS_HOME/bin:/usr/bin:/bin"
+  fi
+}
+
+ssh_config_add() {
+  local name="$1" ip="$2" cfg="$HARNESS_HOME/.ssh/config"
+  cat >> "$cfg" <<EOF
+Host $name $ip
+  HostName $ip
+  User ops
+  IdentityFile $HARNESS_HOME/.ssh/id_ed25519
+  IdentitiesOnly yes
+  UserKnownHostsFile $HARNESS_HOME/.ssh/known_hosts
+  StrictHostKeyChecking accept-new
+EOF
+}
+
+_servers_ensure_network() {
+  if ! d network inspect "$SERVERS_NETWORK" >/dev/null 2>&1; then
+    d network create --driver bridge --subnet "$SERVERS_SUBNET" "$SERVERS_NETWORK" >/dev/null
+  fi
+}
+
+_servers_ensure_image() {
+  if ! d image inspect "$HARNESS_SERVER_IMAGE" >/dev/null 2>&1; then
+    d build -t "$HARNESS_SERVER_IMAGE" /src/harness/server >&2
+  fi
+}
+
+_server_systemd_ready() {
+  local name="$1" st
+  st="$(d exec "$name" systemctl is-system-running 2>/dev/null || true)"
+  [[ "$st" == "running" || "$st" == "degraded" ]]
+}
+
+server_start() {
+  local name="$1"
+  _servers_ensure_network
+  ssh_home_init
+  _servers_ensure_image
+
+  d volume create "${name}-docker" >/dev/null
+  d volume create "${name}-containerd" >/dev/null
+
+  d run -d \
+    --name "$name" \
+    --hostname "$name" \
+    --privileged \
+    --cgroupns=private \
+    --tmpfs /run \
+    --tmpfs /run/lock \
+    --shm-size=256m \
+    --network "$SERVERS_NETWORK" \
+    -v "${name}-docker:/var/lib/docker" \
+    -v "${name}-containerd:/var/lib/containerd" \
+    "$HARNESS_SERVER_IMAGE" >/dev/null
+
+  wait_until 90 "systemd on $name" _server_systemd_ready "$name"
+  wait_until 60 "dockerd on $name" d exec "$name" docker info >/dev/null 2>&1
+
+  local pub
+  pub="$(cat "$HARNESS_HOME/.ssh/id_ed25519.pub")"
+  d exec "$name" sh -eu -c "
+    install -d -m 700 -o ops -g ops /home/ops/.ssh
+    install -d -m 700 /root/.ssh
+    printf '%s\n' \"\$1\" > /home/ops/.ssh/authorized_keys
+    chown ops:ops /home/ops/.ssh/authorized_keys
+    chmod 600 /home/ops/.ssh/authorized_keys
+    printf '%s\n' \"\$1\" > /root/.ssh/authorized_keys
+    chmod 600 /root/.ssh/authorized_keys
+  " -- "$pub"
+
+  local ip
+  ip="$(server_ip "$name")"
+  [[ -n "$ip" ]] || die "server_start: no IP address for $name"
+  ssh_config_add "$name" "$ip"
+
+  wait_until 30 "sshd on $name" ssh -o BatchMode=yes -o ConnectTimeout=3 "$name" true
+}
+
+servers_up() {
+  local name
+  for name in "$@"; do
+    server_start "$name"
+  done
+}
+
+server_ip() {
+  local name="$1"
+  d inspect --format "{{(index .NetworkSettings.Networks \"$SERVERS_NETWORK\").IPAddress}}" "$name"
+}
+
+server_ssh() {
+  local name="$1"
+  shift
+  # shellcheck disable=SC2029 # caller intends client-side expansion of its own arguments
+  ssh "$name" "$@"
+}
+
+server_root() {
+  local name="$1"
+  shift
+  d exec "$name" "$@"
+}
+
+server_destroy() {
+  local name="$1"
+  d rm --force "$name" >/dev/null 2>&1 || true
+  d volume rm --force "${name}-docker" "${name}-containerd" >/dev/null 2>&1 || true
+}
