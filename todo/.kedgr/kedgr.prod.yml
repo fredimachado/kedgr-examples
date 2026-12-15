@@ -25,7 +25,8 @@ apps:
 # The blocks below need services of your own (object storage, Cloudflare,
 # Telegram, an OpenTelemetry collector), so they are left out and Kedgr runs
 # without them. The finished, validated versions are in the Kedgr repository,
-# examples/todo/kedgr.prod.yml, and the user guide explains each one:
+# examples/todo/kedgr.prod.yml. This repository's kedgr.stage.yml shows these
+# services together with the ops example; the user guide explains each one:
 #
 #   destinations, backups, state_backup   nightly database dumps and agent state to S3-compatible storage
 #                                         (and `hooks.pre_deploy: [{backup: main-db}]` on the api, to dump before each deploy)
