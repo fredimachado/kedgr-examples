@@ -8,13 +8,17 @@ machine.
 
 ## Design
 
-- **One container per scenario.** `harness/run.sh A B` runs each scenario in its
-  own child shell with a fresh `RUN_ID` (`kx-<8 hex>`), unique ownership token
-  label, private `DOCKER_CONFIG`/`HOME`, and its own `EXIT` trap cleanup before
-  the next scenario starts.
+- **One container per scenario, parent-owned cleanup.** `harness/run.sh A B`
+  generates each scenario's `RUN_ID` (`kx-<8 hex>`), ownership `TOKEN`, and run
+  directory before starting the child shell. After the child ends for any reason
+  (normal exit, signal, or parent `SIGKILL` after timeout), `run.sh` itself runs
+  idempotent container and volume reconciliation (by CID file, else exact name
+  plus token) before starting the next scenario or exiting.
 - **Signals.** `run.sh` traps `INT` and `TERM`, forwards `TERM` to the active
-  scenario child, waits for its container cleanup to finish, and starts no
-  further scenario.
+  scenario child (including interruptions recorded in the handoff window right
+  before child PID assignment), waits up to `HARNESS_CHILD_CLEANUP_TIMEOUT` for
+  child cleanup, reconciles in the parent if needed, and starts no further
+  scenario.
 - **No tags, no loads, no parent images on the caller's daemon.** On machines
   with internet and `docker buildx`, the runner image is built with BuildKit
   (`DOCKER_BUILDKIT=1 docker build --iidfile --label kedgr-examples.harness.build=<token>`,
@@ -28,22 +32,23 @@ machine.
   images by `label=kedgr-examples.harness.build=<token>` (complete listing),
   verifies each image's exact label with `docker image inspect`, and removes it
   with `docker rmi --no-prune` (never `--force`), failing non-zero on any error.
-- **Bounded waits.** Host-side create, settle, probe, cleanup, and readiness
-  calls plus fixture server readiness probes and diagnostics are individually
+- **Bounded waits.** Host-side create, settle, probe, diagnostics, cleanup, and
+  readiness calls plus fixture server readiness probes and diagnostics are
   bounded by elapsed time (`HARNESS_CREATE_TIMEOUT=120`,
   `HARNESS_SETTLE_TIMEOUT=30`, `HARNESS_PROBE_TIMEOUT=10`,
-  `HARNESS_RM_TIMEOUT=60`, `HARNESS_DOCKERD_TIMEOUT=60`,
-  `HARNESS_CHILD_CLEANUP_TIMEOUT=90`, `SERVERS_PROBE_TIMEOUT=10`). Image builds,
-  rootfs export, and scenario execution stay unbounded and are covered by the CI
-  job `timeout-minutes`.
-- **Failed-run diagnostics.** When a run fails (without `--keep`), `run_cleanup`
+  `HARNESS_DIAG_TIMEOUT=30`, `HARNESS_RM_TIMEOUT=60`,
+  `HARNESS_DOCKERD_TIMEOUT=60`, `HARNESS_CHILD_CLEANUP_TIMEOUT=90`,
+  `SERVERS_PROBE_TIMEOUT=10`). Image builds/imports, rootfs export, and scenario
+  execution stay unbounded and are covered by the CI job `timeout-minutes`.
+- **Failed-run diagnostics.** When a run fails (without `--keep`), cleanup
   creates a fresh host-private (`0700`) directory under `HARNESS_FAILED_LOGS_DIR`
   (default `${TMPDIR:-/tmp}`), captures the runner's `docker logs` directly into
   that host-private directory outside the scenario-writable `/logs` mount, and
-  copies only regular non-symlink files from `/logs`. It prints
-  `Failed run logs saved: <path>` only if the copy succeeded. Diagnostic
-  failures are reported and never block container or volume removal. Passing
-  runs leave no log directory behind.
+  copies only regular non-symlink files from `/logs`, all within one total
+  budget (`HARNESS_DIAG_TIMEOUT=30`). It prints `Failed run logs saved: <path>`
+  only if the copy succeeded. Diagnostic failures or budget exhaustion are
+  reported and never block container or volume removal. Passing runs leave no
+  log directory behind.
 - **Private Docker client config.** `outer_env` requires `DOCKER_HOST` to be
   set, unsets `DOCKER_CONTEXT`, `BUILDX_CONFIG`, and `BUILDX_BUILDER`, and
   points `DOCKER_CONFIG` and `HOME` at empty per-run directories.

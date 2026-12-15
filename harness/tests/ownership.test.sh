@@ -23,10 +23,27 @@ source "$TESTS_DIR/daemon.sh"
 
 CALLER_HOST="${DOCKER_HOST:-}"
 REAL_DOCKER="$(command -v docker)"
+REAL_MKDIR="$(command -v mkdir)"
+REAL_CP="$(command -v cp)"
 
 TEST_ROOT=""
 BUNDLE_DIR=""
 SCENARIOS_TMP=""
+
+wait_for_file() {
+  local path="$1" pid="$2" limit="${3:-60}"
+  local deadline=$((SECONDS + limit))
+  while (( SECONDS < deadline )); do
+    if [[ -f "$path" ]]; then
+      return 0
+    fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+      return 1
+    fi
+    sleep 0.1
+  done
+  return 1
+}
 
 test_cleanup() {
   local st=$?
@@ -1681,6 +1698,283 @@ EOF
   expect_eq "no_load_pull_tag: no forbidden command, tagged build, or tagged import" "" "$bad_sub"
 }
 
+# Council-r1 Item 1: TERM delivered in the run.sh handoff window (widened via
+# mkdir shim) must still cancel the child, remove container/volume, print run ID
+# and token, and exit non-zero.
+test_c1_term_in_handoff_window_cleans_up() {
+  mkdir -p "$SCENARIOS_TMP"
+  cat > "$SCENARIOS_TMP/c1-handoff-slow.sh" <<'EOF'
+#!/usr/bin/env bash
+touch /logs/handoff-started
+sleep 30
+EOF
+
+  local shim="$TEST_DAEMON_DIR/tmp/shim-c1-handoff"
+  local hit="$TEST_DAEMON_DIR/tmp/c1-handoff-hit"
+  local rel="$TEST_DAEMON_DIR/tmp/c1-handoff-rel"
+  mkdir -p "$shim"
+  rm -f "$hit" "$rel"
+
+  cat > "$shim/mkdir" <<EOF
+#!/usr/bin/env bash
+"$REAL_MKDIR" "\$@"
+rc=\$?
+for arg in "\$@"; do
+  if [[ "\$arg" == *"/kx-run."*"/logs" && ! -f "$hit" ]]; then
+    touch "$hit"
+    for _ in \$(seq 1 100); do
+      [[ -f "$rel" ]] && break
+      sleep 0.1
+    done
+    break
+  fi
+done
+exit \$rc
+EOF
+  chmod +x "$shim/mkdir"
+
+  local before_ps before_vol before_imgs
+  before_ps="$(complete_listing docker ps -aq --no-trunc | sort)"
+  before_vol="$(complete_listing docker volume ls -q | sort)"
+  before_imgs="$(complete_listing docker images -aq --no-trunc | sort)"
+
+  local -a extra=()
+  [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
+  local out_file="$TEST_DAEMON_DIR/tmp/c1-handoff.out"
+  TMPDIR="$TEST_DAEMON_DIR/tmp" \
+  HARNESS_RUN_ID="kx-c1hand1" \
+  HARNESS_CHILD_CLEANUP_TIMEOUT=5 \
+  HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" \
+  PATH="$shim:$PATH" \
+    bash "$HARNESS_DIR/run.sh" "${extra[@]}" c1-handoff-slow >"$out_file" 2>&1 &
+  local rpid=$!
+
+  local reached=0
+  if wait_for_file "$hit" "$rpid" 60; then
+    reached=1
+  fi
+  expect_code "c1_handoff_term: entered handoff window" 1 "$reached" "$(cat "$out_file")"
+
+  kill -TERM "$rpid"
+  sleep 0.2
+  touch "$rel"
+
+  local rc=0
+  wait "$rpid" || rc=$?
+  local out
+  out="$(cat "$out_file")"
+  expect_code "c1_handoff_term: exits non-zero" 1 "$((rc != 0 ? 1 : 0))" "$out"
+  expect_contains "c1_handoff_term: prints run ID" "$out" "kx-c1hand1"
+  expect_contains "c1_handoff_term: prints token" "$out" "token "
+  expect_eq "c1_handoff_term: no containers left" "$before_ps" "$(complete_listing docker ps -aq --no-trunc | sort)"
+  expect_eq "c1_handoff_term: no volumes left" "$before_vol" "$(complete_listing docker volume ls -q | sort)"
+  expect_eq "c1_handoff_term: docker images -a unchanged" "$before_imgs" "$(complete_listing docker images -aq --no-trunc | sort)"
+}
+
+# Council-r1 Item 1: TERM arriving during the final readiness probe (readiness-
+# to-exec window) must prevent starting the scenario, remove container/volume/
+# image, print run ID and token, and exit non-zero.
+test_c1_term_in_readiness_to_exec_window_cleans_up() {
+  mkdir -p "$SCENARIOS_TMP"
+  local scen_marker="$TEST_DAEMON_DIR/tmp/c1-readiness-started"
+  rm -f "$scen_marker"
+  cat > "$SCENARIOS_TMP/c1-readiness-slow.sh" <<'EOF'
+#!/usr/bin/env bash
+touch /logs/scenario-started
+sleep 30
+EOF
+
+  local shim="$TEST_DAEMON_DIR/tmp/shim-c1-readiness"
+  local probe_hit="$TEST_DAEMON_DIR/tmp/c1-probe-hit"
+  local probe_rel="$TEST_DAEMON_DIR/tmp/c1-probe-rel"
+  mkdir -p "$shim"
+  rm -f "$probe_hit" "$probe_rel"
+
+  cat > "$shim/docker" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "exec" && "\${3:-}" == "docker" && "\${4:-}" == "info" ]]; then
+  "$REAL_DOCKER" "\$@"
+  rc=\$?
+  if [[ "\$rc" -eq 0 && ! -f "$probe_hit" ]]; then
+    touch "$probe_hit"
+    for _ in \$(seq 1 100); do
+      [[ -f "$probe_rel" ]] && break
+      sleep 0.1
+    done
+  fi
+  exit \$rc
+fi
+if [[ "\${1:-}" == "exec" ]]; then
+  for arg in "\$@"; do
+    [[ "\$arg" == *"/inner.sh" ]] && touch "$scen_marker"
+  done
+fi
+exec "$REAL_DOCKER" "\$@"
+EOF
+  chmod +x "$shim/docker"
+
+  local before_ps before_vol before_imgs
+  before_ps="$(complete_listing docker ps -aq --no-trunc | sort)"
+  before_vol="$(complete_listing docker volume ls -q | sort)"
+  before_imgs="$(complete_listing docker images -aq --no-trunc | sort)"
+
+  local -a extra=()
+  [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
+  local out_file="$TEST_DAEMON_DIR/tmp/c1-readiness.out"
+  TMPDIR="$TEST_DAEMON_DIR/tmp" \
+  HARNESS_RUN_ID="kx-c1read1" \
+  HARNESS_CHILD_CLEANUP_TIMEOUT=5 \
+  HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" \
+  PATH="$shim:$PATH" \
+    bash "$HARNESS_DIR/run.sh" "${extra[@]}" c1-readiness-slow >"$out_file" 2>&1 &
+  local rpid=$!
+
+  local reached=0
+  if wait_for_file "$probe_hit" "$rpid" 60; then
+    reached=1
+  fi
+  expect_code "c1_readiness_term: entered readiness-to-exec window" 1 "$reached" "$(cat "$out_file")"
+
+  kill -TERM "$rpid"
+  sleep 0.3
+  touch "$probe_rel"
+
+  local rc=0
+  wait "$rpid" || rc=$?
+  local out
+  out="$(cat "$out_file")"
+  expect_code "c1_readiness_term: exits non-zero" 1 "$((rc != 0 ? 1 : 0))" "$out"
+  expect_code "c1_readiness_term: scenario inner.sh never started" 0 "$([[ -f "$scen_marker" ]] && echo 1 || echo 0)" "$out"
+  expect_contains "c1_readiness_term: prints run ID" "$out" "kx-c1read1"
+  expect_contains "c1_readiness_term: prints token" "$out" "token "
+  expect_eq "c1_readiness_term: no containers left" "$before_ps" "$(complete_listing docker ps -aq --no-trunc | sort)"
+  expect_eq "c1_readiness_term: no volumes left" "$before_vol" "$(complete_listing docker volume ls -q | sort)"
+  expect_eq "c1_readiness_term: docker images -a unchanged" "$before_imgs" "$(complete_listing docker images -aq --no-trunc | sort)"
+}
+
+# Council-r1 Item 1: When the child is SIGKILLed mid-cleanup after hitting
+# HARNESS_CHILD_CLEANUP_TIMEOUT, the parent itself reconciles container, volume,
+# and runner image cleanup, prints run ID and token, and exits non-zero.
+test_c1_sigkilled_child_mid_cleanup_reconciled_by_parent() {
+  mkdir -p "$SCENARIOS_TMP"
+  cat > "$SCENARIOS_TMP/c1-kill-slow.sh" <<'EOF'
+#!/usr/bin/env bash
+touch /logs/ready
+sleep 30
+EOF
+
+  local shim="$TEST_DAEMON_DIR/tmp/shim-c1-kill"
+  local stalled_once="$TEST_DAEMON_DIR/tmp/c1-logs-stalled"
+  mkdir -p "$shim"
+  rm -f "$stalled_once"
+
+  cat > "$shim/docker" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "logs" && ! -f "$stalled_once" ]]; then
+  touch "$stalled_once"
+  sleep 10
+fi
+exec "$REAL_DOCKER" "\$@"
+EOF
+  chmod +x "$shim/docker"
+
+  local before_ps before_vol before_imgs
+  before_ps="$(complete_listing docker ps -aq --no-trunc | sort)"
+  before_vol="$(complete_listing docker volume ls -q | sort)"
+  before_imgs="$(complete_listing docker images -aq --no-trunc | sort)"
+
+  local -a extra=()
+  [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
+  local out_file="$TEST_DAEMON_DIR/tmp/c1-kill.out"
+  TMPDIR="$TEST_DAEMON_DIR/tmp" \
+  HARNESS_RUN_ID="kx-c1kill1" \
+  HARNESS_CHILD_CLEANUP_TIMEOUT=2 \
+  HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" \
+  PATH="$shim:$PATH" \
+    bash "$HARNESS_DIR/run.sh" "${extra[@]}" c1-kill-slow >"$out_file" 2>&1 &
+  local rpid=$!
+
+  local ready=0 cid="" i
+  for i in $(seq 1 120); do
+    cid="$(docker ps -q --no-trunc --filter 'name=^/kx-c1kill1$' | head -n1)"
+    if [[ -n "$cid" ]] && docker exec "$cid" test -f /logs/ready >/dev/null 2>&1; then
+      ready=1
+      break
+    fi
+    if ! kill -0 "$rpid" 2>/dev/null; then
+      break
+    fi
+    sleep 0.5
+  done
+  expect_code "c1_sigkill_reconcile: reached ready" 1 "$ready" "$(cat "$out_file")"
+
+  kill -TERM "$rpid"
+  local rc=0
+  wait "$rpid" || rc=$?
+  local out
+  out="$(cat "$out_file")"
+  expect_code "c1_sigkill_reconcile: exits non-zero" 1 "$((rc != 0 ? 1 : 0))" "$out"
+  expect_contains "c1_sigkill_reconcile: parent terminated stalled child" "$out" "reconciling in parent"
+  expect_contains "c1_sigkill_reconcile: prints run ID" "$out" "kx-c1kill1"
+  expect_contains "c1_sigkill_reconcile: prints token" "$out" "token "
+  expect_eq "c1_sigkill_reconcile: container removed by parent" "$before_ps" "$(complete_listing docker ps -aq --no-trunc | sort)"
+  expect_eq "c1_sigkill_reconcile: volume removed by parent" "$before_vol" "$(complete_listing docker volume ls -q | sort)"
+  expect_eq "c1_sigkill_reconcile: runner image removed cleanly" "$before_imgs" "$(complete_listing docker images -aq --no-trunc | sort)"
+}
+
+# Council-r1 Item 1 (council-b F2): One total diagnostic budget bounds
+# cumulative log copies so slow copies cannot starve container/volume removal.
+test_c1_diagnostic_budget_bounds_cumulative_log_copies() {
+  mkdir -p "$SCENARIOS_TMP"
+  cat > "$SCENARIOS_TMP/c1-many-logs.sh" <<'EOF'
+#!/usr/bin/env bash
+for n in 1 2 3 4 5 6; do
+  echo "payload-$n" > "/logs/diag-${n}.txt"
+done
+exit 1
+EOF
+
+  local shim="$TEST_DAEMON_DIR/tmp/shim-c1-diag"
+  local cp_started="$TEST_DAEMON_DIR/tmp/c1-cp-started"
+  mkdir -p "$shim"
+  rm -f "$cp_started"
+
+  cat > "$shim/cp" <<EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  if [[ "\$arg" == *"/diag-"*".txt" ]]; then
+    touch "$cp_started"
+    sleep 2
+    break
+  fi
+done
+exec "$REAL_CP" "\$@"
+EOF
+  chmod +x "$shim/cp"
+
+  local before_ps before_vol
+  before_ps="$(complete_listing docker ps -aq --no-trunc | sort)"
+  before_vol="$(complete_listing docker volume ls -q | sort)"
+
+  local -a extra=()
+  [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
+  local out rc=0
+  out="$(
+    TMPDIR="$TEST_DAEMON_DIR/tmp" \
+    HARNESS_DIAG_TIMEOUT=3 \
+    HARNESS_FAILED_LOGS_DIR="$TEST_DAEMON_DIR/tmp/c1-diag-logs" \
+    HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" \
+    PATH="$shim:$PATH" \
+      bash "$HARNESS_DIR/run.sh" "${extra[@]}" c1-many-logs 2>&1
+  )" || rc=$?
+
+  expect_code "c1_diag_budget: exits non-zero" 1 "$((rc != 0 ? 1 : 0))" "$out"
+  expect_code "c1_diag_budget: slow cp shim engaged" 1 "$([[ -f "$cp_started" ]] && echo 1 || echo 0)" "$out"
+  expect_contains "c1_diag_budget: reports budget exhausted" "$out" "diagnostic budget"
+  expect_eq "c1_diag_budget: container still removed" "$before_ps" "$(complete_listing docker ps -aq --no-trunc | sort)"
+  expect_eq "c1_diag_budget: volume still removed" "$before_vol" "$(complete_listing docker volume ls -q | sort)"
+}
+
 # Council-r1 Item 2 (council-b F3): A build/import that commits the labeled
 # image and then exits non-zero still cleans up that image by label in run.sh
 # and runner_build_and_export.
@@ -2119,6 +2413,10 @@ test_f4_cleanup_never_deletes_inherited_run_base_dir
 test_f5_term_during_inflight_create_cleans_up
 test_f5_repeated_signals_during_cleanup_finish_cleanup
 test_f5_stalled_create_bounds_wait_and_reconciles
+test_c1_term_in_handoff_window_cleans_up
+test_c1_term_in_readiness_to_exec_window_cleans_up
+test_c1_sigkilled_child_mid_cleanup_reconciled_by_parent
+test_c1_diagnostic_budget_bounds_cumulative_log_copies
 test_c2_failed_build_after_image_creation_cleans_up_by_label
 test_c2_image_cleanup_guards_foreign_mismatch_and_unlabeled_images
 test_f6_scenario_exiting_137_runs_next_scenario

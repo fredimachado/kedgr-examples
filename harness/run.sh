@@ -71,6 +71,9 @@ BUILD_TOKEN="$(rand_hex 16)"
 BUILD_ARMED=0
 IMAGE_ID=""
 CURRENT_CHILD=""
+ACTIVE_RUN_ID=""
+ACTIVE_TOKEN=""
+ACTIVE_RUN_DIR=""
 INTERRUPTED=0
 INTERRUPT_RC=0
 SIGNAL_COUNT=0
@@ -81,6 +84,15 @@ run_sh_exit() {
   set +e
   trap '' INT TERM
   trap - EXIT
+  if [[ -n "${ACTIVE_RUN_DIR:-}" ]]; then
+    run_cleanup_run "$ACTIVE_RUN_ID" "$ACTIVE_TOKEN" "$ACTIVE_RUN_DIR" "$st" 0 1 || st=1
+    if [[ "$HARNESS_KEEP" -eq 0 && -d "$ACTIVE_RUN_DIR" ]]; then
+      rm -rf -- "$ACTIVE_RUN_DIR"
+    fi
+    ACTIVE_RUN_ID=""
+    ACTIVE_TOKEN=""
+    ACTIVE_RUN_DIR=""
+  fi
   if [[ "$BUILD_ARMED" -eq 1 && "$HARNESS_KEEP" -eq 0 ]]; then
     runner_image_cleanup "$BUILD_TOKEN" || st=1
   fi
@@ -117,12 +129,29 @@ for scenario in "${SCENARIOS[@]}"; do
     break
   fi
 
+  if [[ -n "${HARNESS_RUN_ID:-}" ]]; then
+    SCEN_RUN_ID="$HARNESS_RUN_ID"
+  else
+    SCEN_RUN_ID="kx-$(rand_hex 4)"
+  fi
+  SCEN_TOKEN="$(rand_hex 16)"
+  SCEN_RUN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kx-run.XXXXXX")"
+  chmod 700 "$SCEN_RUN_DIR"
+  mkdir -p "$SCEN_RUN_DIR/logs"
+  ACTIVE_RUN_ID="$SCEN_RUN_ID"
+  ACTIVE_TOKEN="$SCEN_TOKEN"
+  ACTIVE_RUN_DIR="$SCEN_RUN_DIR"
+
   (
-    run_one "$IMAGE_ID" "$scenario"
+    run_one "$IMAGE_ID" "$scenario" "$SCEN_RUN_ID" "$SCEN_TOKEN" "$SCEN_RUN_DIR"
   ) &
   CURRENT_CHILD=$!
+  if [[ "$INTERRUPTED" -ne 0 ]]; then
+    kill -TERM "$CURRENT_CHILD" 2>/dev/null || true
+  fi
 
   rc=0
+  child_killed=0
   cleanup_deadline=0
   # Wait until the child exits; once interrupted, bound the wait by
   # HARNESS_CHILD_CLEANUP_TIMEOUT and never ignore repeated signals (F5).
@@ -148,10 +177,12 @@ for scenario in "${SCENARIOS[@]}"; do
         break
       fi
       if (( SECONDS >= cleanup_deadline )); then
-        printf 'harness: child %s did not finish cleanup within %ss; terminating\n' \
-          "$CURRENT_CHILD" "$HARNESS_CHILD_CLEANUP_TIMEOUT" >&2
+        printf 'harness: child %s for %s (token %s) did not finish cleanup within %ss; terminating and reconciling in parent\n' \
+          "$CURRENT_CHILD" "$SCEN_RUN_ID" "$SCEN_TOKEN" "$HARNESS_CHILD_CLEANUP_TIMEOUT" >&2
         kill -KILL "$CURRENT_CHILD" 2>/dev/null || true
         wait "$CURRENT_CHILD" 2>/dev/null || true
+        child_killed=1
+        rc=1
         INTERRUPT_RC=1
         break
       fi
@@ -160,9 +191,34 @@ for scenario in "${SCENARIOS[@]}"; do
   done
   CURRENT_CHILD=""
 
+  # Parent always reconciles container/volume cleanup after the child ends
+  # (exit, signal, or SIGKILL), idempotently if the child already finished it.
+  cleanup_rc="$rc"
+  if [[ "$INTERRUPTED" -ne 0 && "$cleanup_rc" -eq 0 ]]; then
+    cleanup_rc="$INTERRUPT_RC"
+  fi
+  reconcile_rc=0
+  set +e
+  run_cleanup_run "$SCEN_RUN_ID" "$SCEN_TOKEN" "$SCEN_RUN_DIR" "$cleanup_rc" 0 1
+  reconcile_rc=$?
+  set -e
+  if [[ "$reconcile_rc" -ne 0 && "$rc" -eq 0 ]]; then
+    rc="$reconcile_rc"
+  fi
+  if [[ "$reconcile_rc" -ne 0 && "$INTERRUPTED" -ne 0 ]]; then
+    INTERRUPT_RC=1
+  fi
+  if [[ "$HARNESS_KEEP" -eq 0 && -d "$SCEN_RUN_DIR" ]]; then
+    rm -rf -- "$SCEN_RUN_DIR"
+  fi
+  ACTIVE_RUN_ID=""
+  ACTIVE_TOKEN=""
+  ACTIVE_RUN_DIR=""
+
   # Stop the loop only on the parent's recorded interruption, not on a child exit >= 128 (F6).
-  if [[ "$INTERRUPTED" -ne 0 ]]; then
-    exit "$INTERRUPT_RC"
+  if [[ "$INTERRUPTED" -ne 0 || "$child_killed" -ne 0 ]]; then
+    printf 'harness: interrupted run %s (token %s)\n' "$SCEN_RUN_ID" "$SCEN_TOKEN" >&2
+    exit "${INTERRUPT_RC:-1}"
   fi
 
   if [[ "$rc" -eq 0 ]]; then

@@ -12,6 +12,7 @@ HARNESS_SETTLE_TIMEOUT="${HARNESS_SETTLE_TIMEOUT:-30}"
 HARNESS_PROBE_TIMEOUT="${HARNESS_PROBE_TIMEOUT:-10}"
 HARNESS_RM_TIMEOUT="${HARNESS_RM_TIMEOUT:-60}"
 HARNESS_DOCKERD_TIMEOUT="${HARNESS_DOCKERD_TIMEOUT:-60}"
+HARNESS_DIAG_TIMEOUT="${HARNESS_DIAG_TIMEOUT:-30}"
 HARNESS_CHILD_CLEANUP_TIMEOUT="${HARNESS_CHILD_CLEANUP_TIMEOUT:-90}"
 
 # Clear inherited lifecycle state so an unrelated environment variable can never
@@ -329,15 +330,19 @@ run_claim() {
   RUN_CID="$(cat "$RUN_DIR/cid")"
 }
 
-# Best-effort diagnostic preservation under set +e: never aborts cleanup,
-# captures host-side daemon logs directly into a fresh host-private (0700)
-# directory outside the scenario-writable /logs mount, copies only regular
-# non-symlink files from /logs, reports every step failure, and prints the
-# saved path only if the copy succeeded (F8).
+# Best-effort diagnostic preservation under set +e with a single total elapsed
+# budget (HARNESS_DIAG_TIMEOUT): never aborts cleanup, captures host-side daemon
+# logs directly into a fresh host-private (0700) directory outside the
+# scenario-writable /logs mount, copies only regular non-symlink files from
+# /logs, reports every step failure, and prints the saved path only if the copy
+# succeeded (F8, council-a F2, council-b F2).
 _preserve_failed_logs() {
   local cid="${1:-}"
   local orig_opts="$-" had_err=0 copy_err=0
   set +e
+
+  local diag_limit="${HARNESS_DIAG_TIMEOUT:-30}"
+  local diag_deadline=$((SECONDS + diag_limit))
 
   local base="${HARNESS_FAILED_LOGS_DIR:-${TMPDIR:-/tmp}}"
   if ! mkdir -p "$base"; then
@@ -358,10 +363,21 @@ _preserve_failed_logs() {
     had_err=1
   fi
 
+  local rem step_t
   if [[ -n "$cid" ]]; then
-    if ! _d_timeout "$HARNESS_PROBE_TIMEOUT" logs "$cid" > "$saved/runner-dockerd.log" 2>&1; then
-      printf 'harness: failed to capture runner docker logs for %s\n' "$cid" >&2
+    rem=$((diag_deadline - SECONDS))
+    if (( rem <= 0 )); then
+      printf 'harness: failed to capture runner docker logs for %s: diagnostic budget (%ss) exhausted\n' "$cid" "$diag_limit" >&2
       had_err=1
+    else
+      step_t="$HARNESS_PROBE_TIMEOUT"
+      if (( rem < step_t )); then
+        step_t="$rem"
+      fi
+      if ! _d_timeout "$step_t" logs "$cid" > "$saved/runner-dockerd.log" 2>&1; then
+        printf 'harness: failed to capture runner docker logs for %s\n' "$cid" >&2
+        had_err=1
+      fi
     fi
   fi
 
@@ -371,8 +387,19 @@ _preserve_failed_logs() {
       [[ -L "$src" || ! -f "$src" ]] && continue
       rel="${src#"$RUN_DIR/logs/"}"
       [[ "$rel" == "runner-dockerd.log" ]] && continue
+      rem=$((diag_deadline - SECONDS))
+      if (( rem <= 0 )); then
+        printf 'harness: failed to save logs: diagnostic budget (%ss) exhausted before copying %s\n' "$diag_limit" "$rel" >&2
+        copy_err=1
+        had_err=1
+        break
+      fi
+      step_t="$HARNESS_PROBE_TIMEOUT"
+      if (( rem < step_t )); then
+        step_t="$rem"
+      fi
       dst="$saved/$rel"
-      if ! mkdir -p "$(dirname "$dst")" || ! timeout -k 2 "$HARNESS_PROBE_TIMEOUT" cp -P -- "$src" "$dst"; then
+      if ! mkdir -p "$(dirname "$dst")" || ! timeout -k 2 "$step_t" cp -P -- "$src" "$dst"; then
         printf 'harness: failed to save logs: copy of %s failed\n' "$rel" >&2
         copy_err=1
         had_err=1
@@ -387,6 +414,136 @@ _preserve_failed_logs() {
   return "$had_err"
 }
 
+# Idempotent container, volume, and log cleanup for a single scenario run.
+# Invoked by the child's EXIT trap (run_cleanup) and reconciled by the parent
+# run.sh after the child ends for any reason (exit, signal, or SIGKILL) so
+# cleanup can never be lost to a KILL (council-a F1/F2, council-b F1/F2).
+run_cleanup_run() {
+  local run_id="${1:-}" token="${2:-}" run_dir="${3:-}" rc="${4:-0}" unsettled="${5:-0}" is_parent="${6:-0}"
+  local orig_opts="$-"
+  set +e
+
+  if [[ "$is_parent" -eq 1 && -n "$run_dir" && -f "$run_dir/cleanup-verified" ]]; then
+    [[ "$orig_opts" == *e* ]] && set -e
+    return "$rc"
+  fi
+
+  local cid=""
+  if [[ -n "$run_dir" && -s "$run_dir/cid" ]]; then
+    cid="$(cat "$run_dir/cid")"
+  elif [[ -n "$run_id" && -n "$token" ]]; then
+    local found=""
+    if found="$(complete_listing _d_timeout "$HARNESS_PROBE_TIMEOUT" ps -aq --no-trunc \
+      --filter "name=^/${run_id}\$" --filter "label=kedgr-examples.harness.token=${token}")"; then
+      cid="$found"
+    else
+      printf 'cleanup: failed to list containers for %s (token %s)\n' "$run_id" "$token" >&2
+      rc=1
+    fi
+  fi
+
+  if [[ -z "$cid" && "$unsettled" -ne 0 ]]; then
+    printf 'cleanup: ownership unresolved for %s (token %s) after unsettled create; refusing to remove by name alone\n' \
+      "${run_id:-unknown}" "${token:-unknown}" >&2
+    rc=1
+  fi
+
+  if [[ "${HARNESS_KEEP:-0}" -eq 1 && -n "$cid" ]]; then
+    if [[ "$is_parent" -eq 0 ]]; then
+      printf 'Kept run container: %s\n' "$cid"
+      printf '  enter:  docker exec -it %s bash\n' "$cid"
+      printf '  remove: docker rm --force --volumes %s\n' "$cid"
+    fi
+    [[ "$orig_opts" == *e* ]] && set -e
+    return "$rc"
+  fi
+
+  local cid_exists=0
+  if [[ -n "$cid" ]]; then
+    local ps_pre=""
+    if ps_pre="$(complete_listing _d_timeout "$HARNESS_PROBE_TIMEOUT" ps -aq --no-trunc)"; then
+      if printf '%s\n' "$ps_pre" | grep -Fxq "$cid"; then
+        cid_exists=1
+      fi
+    else
+      printf 'cleanup: failed to list containers before removal for %s (token %s)\n' \
+        "${run_id:-unknown}" "${token:-unknown}" >&2
+      cid_exists=1
+      rc=1
+    fi
+  fi
+
+  if [[ "$rc" -ne 0 && ( -z "$run_dir" || ! -f "$run_dir/logs-preserved" ) ]]; then
+    if [[ "$cid_exists" -eq 1 || ( -n "$run_dir" && -d "$run_dir/logs" && "$is_parent" -eq 0 ) ]]; then
+      RUN_ID="$run_id" RUN_DIR="$run_dir" _preserve_failed_logs "$cid" || rc=1
+      if [[ -n "$run_dir" && -d "$run_dir" ]]; then
+        : > "$run_dir/logs-preserved" 2>/dev/null || true
+      fi
+    fi
+  fi
+
+  local cleanup_err=0
+  if [[ -n "$cid" && "$cid_exists" -eq 1 ]]; then
+    local vols=""
+    if ! vols="$(complete_listing _d_timeout "$HARNESS_PROBE_TIMEOUT" inspect \
+      --format '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}{{"\n"}}{{end}}{{end}}' "$cid")"; then
+      echo "cleanup: failed to read mounts for $cid" >&2
+      cleanup_err=1
+      rc=1
+      vols=""
+    fi
+
+    if ! _d_timeout "$HARNESS_RM_TIMEOUT" rm --force --volumes "$cid" >/dev/null; then
+      echo "cleanup: failed to remove container $cid" >&2
+      cleanup_err=1
+      rc=1
+    fi
+
+    if _d_timeout "$HARNESS_PROBE_TIMEOUT" inspect "$cid" >/dev/null 2>&1; then
+      echo "cleanup: container still exists after removal: $cid" >&2
+      cleanup_err=1
+      rc=1
+    fi
+
+    local ps_all=""
+    if ! ps_all="$(complete_listing _d_timeout "$HARNESS_PROBE_TIMEOUT" ps -aq --no-trunc)"; then
+      echo "cleanup: failed to verify container removal for $cid" >&2
+      cleanup_err=1
+      rc=1
+    elif printf '%s\n' "$ps_all" | grep -Fxq "$cid"; then
+      echo "cleanup: container still listed after removal: $cid" >&2
+      cleanup_err=1
+      rc=1
+    fi
+
+    if [[ -n "$vols" ]]; then
+      local vol_all=""
+      if ! vol_all="$(complete_listing _d_timeout "$HARNESS_PROBE_TIMEOUT" volume ls -q)"; then
+        echo "cleanup: failed to verify volume removal for $cid" >&2
+        cleanup_err=1
+        rc=1
+      else
+        local v
+        while IFS= read -r v; do
+          [[ -z "$v" ]] && continue
+          if printf '%s\n' "$vol_all" | grep -Fxq "$v"; then
+            echo "cleanup: volume still exists after removal: $v" >&2
+            cleanup_err=1
+            rc=1
+          fi
+        done <<< "$vols"
+      fi
+    fi
+  fi
+
+  if [[ "$cleanup_err" -eq 0 && -n "$run_dir" && -d "$run_dir" && "$is_parent" -eq 0 ]]; then
+    : > "$run_dir/cleanup-verified" 2>/dev/null || true
+  fi
+
+  [[ "$orig_opts" == *e* ]] && set -e
+  return "$rc"
+}
+
 run_cleanup() {
   local rc="${1:-$?}"
   # Cleanup runs under set +e and ignores repeated signals so container and
@@ -395,82 +552,8 @@ run_cleanup() {
   trap '' INT TERM
   trap - EXIT
 
-  local cid=""
-  if [[ -n "${RUN_DIR:-}" && -s "$RUN_DIR/cid" ]]; then
-    cid="$(cat "$RUN_DIR/cid")"
-  elif [[ -n "${RUN_ID:-}" && -n "${TOKEN:-}" ]]; then
-    local found=""
-    if found="$(complete_listing _d_timeout "$HARNESS_PROBE_TIMEOUT" ps -aq --no-trunc \
-      --filter "name=^/${RUN_ID}\$" --filter "label=kedgr-examples.harness.token=${TOKEN}")"; then
-      cid="$found"
-    else
-      printf 'cleanup: failed to list containers for %s (token %s)\n' "$RUN_ID" "$TOKEN" >&2
-      rc=1
-    fi
-  fi
-
-  if [[ -z "$cid" && "${RUN_CREATE_UNSETTLED:-0}" -ne 0 ]]; then
-    printf 'cleanup: ownership unresolved for %s (token %s) after unsettled create; refusing to remove by name alone\n' \
-      "${RUN_ID:-unknown}" "${TOKEN:-unknown}" >&2
-    rc=1
-  fi
-
-  if [[ "${HARNESS_KEEP:-0}" -eq 1 && -n "$cid" ]]; then
-    printf 'Kept run container: %s\n' "$cid"
-    printf '  enter:  docker exec -it %s bash\n' "$cid"
-    printf '  remove: docker rm --force --volumes %s\n' "$cid"
-    exit "$rc"
-  fi
-
-  if [[ "$rc" -ne 0 ]]; then
-    _preserve_failed_logs "$cid" || rc=1
-  fi
-
-  if [[ -n "$cid" ]]; then
-    local vols=""
-    if ! vols="$(complete_listing _d_timeout "$HARNESS_PROBE_TIMEOUT" inspect \
-      --format '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}{{"\n"}}{{end}}{{end}}' "$cid")"; then
-      echo "cleanup: failed to read mounts for $cid" >&2
-      rc=1
-      vols=""
-    fi
-
-    if ! _d_timeout "$HARNESS_RM_TIMEOUT" rm --force --volumes "$cid" >/dev/null; then
-      echo "cleanup: failed to remove container $cid" >&2
-      rc=1
-    fi
-
-    if _d_timeout "$HARNESS_PROBE_TIMEOUT" inspect "$cid" >/dev/null 2>&1; then
-      echo "cleanup: container still exists after removal: $cid" >&2
-      rc=1
-    fi
-
-    local ps_all=""
-    if ! ps_all="$(complete_listing _d_timeout "$HARNESS_PROBE_TIMEOUT" ps -aq --no-trunc)"; then
-      echo "cleanup: failed to verify container removal for $cid" >&2
-      rc=1
-    elif printf '%s\n' "$ps_all" | grep -Fxq "$cid"; then
-      echo "cleanup: container still listed after removal: $cid" >&2
-      rc=1
-    fi
-
-    if [[ -n "$vols" ]]; then
-      local vol_all=""
-      if ! vol_all="$(complete_listing _d_timeout "$HARNESS_PROBE_TIMEOUT" volume ls -q)"; then
-        echo "cleanup: failed to verify volume removal for $cid" >&2
-        rc=1
-      else
-        local v
-        while IFS= read -r v; do
-          [[ -z "$v" ]] && continue
-          if printf '%s\n' "$vol_all" | grep -Fxq "$v"; then
-            echo "cleanup: volume still exists after removal: $v" >&2
-            rc=1
-          fi
-        done <<< "$vols"
-      fi
-    fi
-  fi
+  run_cleanup_run "${RUN_ID:-}" "${TOKEN:-}" "${RUN_DIR:-}" "$rc" "${RUN_CREATE_UNSETTLED:-0}" 0
+  rc=$?
 
   # Remove only a directory explicitly created and owned by this invocation (F4).
   if [[ -n "${RUN_OWNED_DIR:-}" && -d "$RUN_OWNED_DIR" ]]; then
@@ -508,6 +591,9 @@ _wait_for_private_dockerd() {
       probe_t="$rem"
     fi
     if last_err="$(_d_timeout "$probe_t" exec "$RUN_CID" docker info 2>&1 >/dev/null)"; then
+      if [[ "$CHILD_CANCELLED" -ne 0 ]]; then
+        exit 143
+      fi
       return 0
     fi
     if (( SECONDS >= deadline )); then
@@ -523,6 +609,7 @@ _wait_for_private_dockerd() {
 
 run_one() {
   local image_id="$1" scenario="$2"
+  local pre_run_id="${3:-}" pre_token="${4:-}" pre_run_dir="${5:-}"
   RUN_OWNED_DIR=""
   RUN_CID=""
   RUN_CREATE_PID=""
@@ -530,26 +617,41 @@ run_one() {
   RUN_ACTIVE_PID=""
   CHILD_CANCELLED=0
 
-  if [[ -n "${HARNESS_RUN_ID:-}" ]]; then
-    validate_run_id "$HARNESS_RUN_ID" || exit 2
-    RUN_ID="$HARNESS_RUN_ID"
+  if [[ -n "$pre_run_id" && -n "$pre_token" && -n "$pre_run_dir" ]]; then
+    validate_run_id "$pre_run_id" || exit 2
+    RUN_ID="$pre_run_id"
+    TOKEN="$pre_token"
+    RUN_DIR="$pre_run_dir"
+    # Parent run.sh owns $RUN_DIR and removes it after its own post-child cleanup.
+    RUN_OWNED_DIR=""
   else
-    RUN_ID="kx-$(rand_hex 4)"
-  fi
-  TOKEN="$(rand_hex 16)"
+    if [[ -n "${HARNESS_RUN_ID:-}" ]]; then
+      validate_run_id "$HARNESS_RUN_ID" || exit 2
+      RUN_ID="$HARNESS_RUN_ID"
+    else
+      RUN_ID="kx-$(rand_hex 4)"
+    fi
+    TOKEN="$(rand_hex 16)"
 
-  # Keep ownership files directly inside a freshly created private directory (F1, F4).
-  RUN_OWNED_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kx-run.XXXXXX")"
-  chmod 700 "$RUN_OWNED_DIR"
-  RUN_DIR="$RUN_OWNED_DIR"
+    # Keep ownership files directly inside a freshly created private directory (F1, F4).
+    RUN_OWNED_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kx-run.XXXXXX")"
+    chmod 700 "$RUN_OWNED_DIR"
+    RUN_DIR="$RUN_OWNED_DIR"
+  fi
   mkdir -p "$RUN_DIR/logs"
 
   outer_env "$RUN_DIR"
   run_claim "$image_id"
   _wait_for_private_dockerd
+  if [[ "$CHILD_CANCELLED" -ne 0 ]]; then
+    exit 143
+  fi
 
   run_exec bash /src/harness/inner.sh "$scenario" &
   RUN_ACTIVE_PID=$!
+  if [[ "$CHILD_CANCELLED" -ne 0 ]]; then
+    kill -TERM "$RUN_ACTIVE_PID" 2>/dev/null || true
+  fi
   local exec_rc=0
   while true; do
     set +e
