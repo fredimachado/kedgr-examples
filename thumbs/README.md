@@ -111,15 +111,19 @@ go test -race ./...  # unit tests, no Redis needed
   set -e
   redis=$(docker run -d --rm -p 127.0.0.1::6379 redis:7.4-alpine)
   trap 'docker rm -f "$redis" >/dev/null' EXIT
-  TEST_REDIS_ADDR=$(docker port "$redis" 6379/tcp) go test -race ./...
+  addr=$(docker port "$redis" 6379/tcp) || exit 1
+  [[ -n "$addr" ]] || exit 1
+  TEST_REDIS_ADDR="$addr" go test -race ./...
 )
 ```
 
 ## Set up two servers
 
 You need two Linux servers (`web1` and `web2`) with systemd, fixed private
-addresses (this example uses placeholders `10.0.0.5` and `10.0.0.6`), passwordless
-`sudo` for the SSH user, and the `kedgr` v3.0.0 CLI on your machine.
+addresses (this example uses placeholders `10.0.0.5` and `10.0.0.6`), SSH key
+login and passwordless `sudo` for the SSH user, and the `kedgr` v3.0.0 CLI on
+your machine. Before setup, connect once with `ssh` to each server to check
+and accept its host key.
 
 `kedgr setup` does not touch the firewall. See
 [`cluster-firewall.md`](../cluster-firewall.md) for the required Swarm and
@@ -206,7 +210,10 @@ sudo docker run -d --name thumbs-peek --network thumbs-prod -p 127.0.0.1:8080:80
 # on your machine, POST a PNG to http://localhost:8080/images and read back
 # /images/<id> and /images/<id>/thumb; when done, on web1:
 sudo docker rm -f thumbs-peek
+exit
 ```
+
+The next commands run in your original local `thumbs` shell.
 
 ## Drain and activate during a release
 
