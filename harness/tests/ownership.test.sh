@@ -2073,6 +2073,125 @@ EOF
   docker rmi --no-prune "$tiny_img" >/dev/null 2>&1 || true
 }
 
+# F19 (review round 4): Preserve the first signal's exit status (143 TERM,
+# 130 INT) through final EXIT cleanup wherever the signal arrived (including
+# during build/import and when parent cleanup fails; cleanup errors are
+# reported on stderr without replacing the signal status).
+test_f19_term_during_build_and_term_with_failing_cleanup_exit_143() {
+  local -a extra=()
+  [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
+
+  # Case A: TERM during runner image build/import -> exit 143 and nothing left.
+  local shim_b="$TEST_DAEMON_DIR/tmp/shim-f19-build"
+  local b_hit="$TEST_DAEMON_DIR/tmp/f19-b-hit"
+  local b_rel="$TEST_DAEMON_DIR/tmp/f19-b-rel"
+  mkdir -p "$shim_b"
+  rm -f "$b_hit" "$b_rel"
+
+  cat > "$shim_b/docker" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "import" || "\${1:-}" == "build" ]]; then
+  trap '' TERM
+  out="\$("$REAL_DOCKER" "\$@")"
+  rc=\$?
+  touch "$b_hit"
+  for _ in \$(seq 1 100); do
+    [[ -f "$b_rel" ]] && break
+    sleep 0.1
+  done
+  printf '%s\n' "\$out"
+  exit \$rc
+fi
+exec "$REAL_DOCKER" "\$@"
+EOF
+  chmod +x "$shim_b/docker"
+
+  local before_ps before_vol before_imgs
+  before_ps="$(complete_listing docker ps -aq --no-trunc | sort)"
+  before_vol="$(complete_listing docker volume ls -q | sort)"
+  before_imgs="$(complete_listing docker images -aq --no-trunc | sort)"
+
+  local out_a_file="$TEST_DAEMON_DIR/tmp/f19a.out"
+  TMPDIR="$TEST_DAEMON_DIR/tmp" PATH="$shim_b:$PATH" \
+    bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop >"$out_a_file" 2>&1 &
+  local rpid_a=$!
+
+  local reached_a=0
+  if wait_for_file "$b_hit" "$rpid_a" 60; then
+    reached_a=1
+  fi
+  expect_code "f19_term_build: entered build/import window" 1 "$reached_a" "$(cat "$out_a_file")"
+
+  kill -TERM "$rpid_a"
+  sleep 0.2
+  touch "$b_rel"
+  local rc_a=0
+  wait "$rpid_a" || rc_a=$?
+
+  expect_code "f19_term_build: exits 143" 143 "$rc_a" "$(cat "$out_a_file")"
+  expect_eq "f19_term_build: no containers left" "$before_ps" "$(complete_listing docker ps -aq --no-trunc | sort)"
+  expect_eq "f19_term_build: no volumes left" "$before_vol" "$(complete_listing docker volume ls -q | sort)"
+  expect_eq "f19_term_build: no images left" "$before_imgs" "$(complete_listing docker images -aq --no-trunc | sort)"
+
+  # Case B: TERM mid-scenario with a failing parent cleanup (docker rm fails)
+  # -> still exits 143 and reports the cleanup failure on stderr.
+  mkdir -p "$SCENARIOS_TMP"
+  cat > "$SCENARIOS_TMP/f19-slow.sh" <<'EOF'
+#!/usr/bin/env bash
+touch /logs/ready
+sleep 30
+EOF
+
+  local shim_rm="$TEST_DAEMON_DIR/tmp/shim-f19-rm"
+  mkdir -p "$shim_rm"
+  cat > "$shim_rm/docker" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "rm" ]]; then
+  echo "injected parent cleanup rm failure" >&2
+  exit 1
+fi
+exec "$REAL_DOCKER" "\$@"
+EOF
+  chmod +x "$shim_rm/docker"
+
+  local out_b_file="$TEST_DAEMON_DIR/tmp/f19b.out"
+  TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_RUN_ID="kx-f19rm01" HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" \
+    PATH="$shim_rm:$PATH" \
+    bash "$HARNESS_DIR/run.sh" "${extra[@]}" f19-slow >"$out_b_file" 2>&1 &
+  local rpid_b=$!
+
+  local ready_b=0 cid_b="" i
+  for i in $(seq 1 120); do
+    cid_b="$(docker ps -q --no-trunc --filter 'name=^/kx-f19rm01$' | head -n1)"
+    if [[ -n "$cid_b" ]] && docker exec "$cid_b" test -f /logs/ready >/dev/null 2>&1; then
+      ready_b=1
+      break
+    fi
+    if ! kill -0 "$rpid_b" 2>/dev/null; then
+      break
+    fi
+    sleep 0.5
+  done
+  expect_code "f19_term_fail_cleanup: reached ready" 1 "$ready_b" "$(cat "$out_b_file")"
+
+  kill -TERM "$rpid_b"
+  local rc_b=0
+  wait "$rpid_b" || rc_b=$?
+  local out_b
+  out_b="$(cat "$out_b_file")"
+
+  expect_code "f19_term_fail_cleanup: exits 143 despite failing cleanup" 143 "$rc_b" "$out_b"
+  expect_contains "f19_term_fail_cleanup: reports cleanup failure" "$out_b" "failed to remove container"
+
+  # Clean up the intentionally-unremoved container and its runner image.
+  if [[ -n "$cid_b" ]]; then
+    local img_b
+    img_b="$(docker inspect --format '{{.Image}}' "$cid_b" 2>/dev/null || true)"
+    docker rm --force --volumes "$cid_b" >/dev/null 2>&1 || true
+    [[ -n "$img_b" ]] && docker rmi --no-prune "$img_b" >/dev/null 2>&1 || true
+  fi
+}
+
 # Council-r1 Item 2 (council-b F3): A build/import that commits the labeled
 # image and then exits non-zero still cleans up that image by label in run.sh
 # and runner_build_and_export.
@@ -2517,6 +2636,7 @@ test_c1_sigkilled_child_mid_cleanup_reconciled_by_parent
 test_c1_diagnostic_budget_bounds_cumulative_log_copies
 test_c2r2_failed_child_fallback_listing_reconciled_by_parent
 test_f17_large_listing_finds_owned_container_without_sigpipe
+test_f19_term_during_build_and_term_with_failing_cleanup_exit_143
 test_c2_failed_build_after_image_creation_cleans_up_by_label
 test_c2_image_cleanup_guards_foreign_mismatch_and_unlabeled_images
 test_f6_scenario_exiting_137_runs_next_scenario

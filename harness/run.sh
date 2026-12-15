@@ -86,8 +86,10 @@ run_sh_exit() {
   trap - EXIT
   if [[ -n "${ACTIVE_RUN_DIR:-}" ]]; then
     local need_logs=0
-    [[ "$st" -ne 0 ]] && need_logs=1
-    run_cleanup_run "$ACTIVE_RUN_ID" "$ACTIVE_TOKEN" "$ACTIVE_RUN_DIR" "$need_logs" 0 1 || st=1
+    [[ "$st" -ne 0 || "$INTERRUPTED" -ne 0 ]] && need_logs=1
+    if ! run_cleanup_run "$ACTIVE_RUN_ID" "$ACTIVE_TOKEN" "$ACTIVE_RUN_DIR" "$need_logs" 0 1; then
+      [[ "$INTERRUPTED" -eq 0 ]] && st=1
+    fi
     if [[ "$HARNESS_KEEP" -eq 0 && -d "$ACTIVE_RUN_DIR" ]]; then
       rm -rf -- "$ACTIVE_RUN_DIR"
     fi
@@ -96,9 +98,14 @@ run_sh_exit() {
     ACTIVE_RUN_DIR=""
   fi
   if [[ "$BUILD_ARMED" -eq 1 && "$HARNESS_KEEP" -eq 0 ]]; then
-    runner_image_cleanup "$BUILD_TOKEN" || st=1
+    if ! runner_image_cleanup "$BUILD_TOKEN"; then
+      [[ "$INTERRUPTED" -eq 0 ]] && st=1
+    fi
   fi
   rm -rf -- "$BUILD_TMP"
+  if [[ "$INTERRUPTED" -ne 0 && "$INTERRUPT_RC" -ne 0 ]]; then
+    exit "$INTERRUPT_RC"
+  fi
   exit "$st"
 }
 trap run_sh_exit EXIT
@@ -123,7 +130,52 @@ trap 'on_signal 143' TERM
 
 outer_env "$BUILD_TMP"
 BUILD_ARMED=1
-IMAGE_ID="$(runner_image "$HARNESS_BUNDLE_DIR" "$BUILD_TOKEN")"
+(
+  runner_image "$HARNESS_BUNDLE_DIR" "$BUILD_TOKEN" > "$BUILD_TMP/image_id"
+) &
+CURRENT_CHILD=$!
+if [[ "$INTERRUPTED" -ne 0 ]]; then
+  kill -TERM "$CURRENT_CHILD" 2>/dev/null || true
+fi
+build_rc=0
+build_deadline=0
+while true; do
+  if [[ "$INTERRUPTED" -eq 0 ]]; then
+    set +e
+    wait "$CURRENT_CHILD"
+    build_rc=$?
+    set -e
+    if ! kill -0 "$CURRENT_CHILD" 2>/dev/null; then
+      break
+    fi
+    build_deadline=$((SECONDS + HARNESS_CHILD_CLEANUP_TIMEOUT))
+  else
+    if [[ "$build_deadline" -eq 0 ]]; then
+      build_deadline=$((SECONDS + HARNESS_CHILD_CLEANUP_TIMEOUT))
+    fi
+    if ! kill -0 "$CURRENT_CHILD" 2>/dev/null; then
+      set +e
+      wait "$CURRENT_CHILD"
+      build_rc=$?
+      set -e
+      break
+    fi
+    if (( SECONDS >= build_deadline )); then
+      kill -KILL "$CURRENT_CHILD" 2>/dev/null || true
+      wait "$CURRENT_CHILD" 2>/dev/null || true
+      break
+    fi
+    sleep 0.1
+  fi
+done
+CURRENT_CHILD=""
+if [[ "$INTERRUPTED" -ne 0 ]]; then
+  exit "$INTERRUPT_RC"
+fi
+if [[ "$build_rc" -ne 0 ]] || [[ ! -s "$BUILD_TMP/image_id" ]]; then
+  exit "${build_rc:-1}"
+fi
+IMAGE_ID="$(cat "$BUILD_TMP/image_id")"
 
 overall=0
 for scenario in "${SCENARIOS[@]}"; do
@@ -203,7 +255,6 @@ for scenario in "${SCENARIOS[@]}"; do
   fi
   if ! run_cleanup_run "$SCEN_RUN_ID" "$SCEN_TOKEN" "$SCEN_RUN_DIR" "$need_logs" 0 1; then
     [[ "$rc" -eq 0 ]] && rc=1
-    [[ "$INTERRUPTED" -ne 0 ]] && INTERRUPT_RC=1
   fi
   if [[ "$HARNESS_KEEP" -eq 0 && -d "$SCEN_RUN_DIR" ]]; then
     rm -rf -- "$SCEN_RUN_DIR"
@@ -226,4 +277,7 @@ for scenario in "${SCENARIOS[@]}"; do
   fi
 done
 
+if [[ "$INTERRUPTED" -ne 0 ]]; then
+  exit "$INTERRUPT_RC"
+fi
 exit "$overall"
