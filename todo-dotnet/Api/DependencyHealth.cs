@@ -1,5 +1,7 @@
 internal sealed record DependencyProbe(
-    string Name, Func<CancellationToken, Task> CheckAsync);
+    string Name, bool Required, Func<CancellationToken, Task> CheckAsync);
+
+internal enum HealthState { Ok, Degraded, Unavailable }
 
 internal static class DependencyHealth
 {
@@ -8,6 +10,29 @@ internal static class DependencyHealth
     private const int Pending = 0;
     private const int SucceededInBudget = 1;
     private const int Failed = 2;
+
+    /// <summary>
+    /// Ok when nothing failed; Unavailable when any failed probe is required; otherwise Degraded.
+    /// </summary>
+    internal static HealthState Classify(
+        IReadOnlyList<DependencyProbe> probes,
+        IReadOnlyCollection<string> failed)
+    {
+        if (failed.Count == 0)
+        {
+            return HealthState.Ok;
+        }
+
+        foreach (var probe in probes)
+        {
+            if (probe.Required && failed.Contains(probe.Name))
+            {
+                return HealthState.Unavailable;
+            }
+        }
+
+        return HealthState.Degraded;
+    }
 
     /// <summary>
     /// Runs probes concurrently under one shared deadline. Failures keep probe order.
