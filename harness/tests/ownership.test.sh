@@ -258,6 +258,8 @@ EOF
   out="$(
     HOME="$sent_home" \
     DOCKER_CONTEXT="h1test-nonexistent-remote" \
+    BUILDX_CONFIG="$sent_home/buildx-sentinel" \
+    BUILDX_BUILDER="remote-sentinel-builder" \
     DOCKER_HOST="$DOCKER_HOST" \
     PATH="$shim:$PATH" \
     bash -eu -c '
@@ -269,6 +271,8 @@ EOF
       trap "rm -rf -- \"$tdir\"" EXIT
       test_env_init "$tdir"
       printf "CTX=%s\n" "${DOCKER_CONTEXT:-}"
+      printf "BXCFG=%s\n" "${BUILDX_CONFIG:-}"
+      printf "BXBLD=%s\n" "${BUILDX_BUILDER:-}"
       printf "CFG=%s\n" "${DOCKER_CONFIG:-}"
       printf "ID=%s\n" "$(docker info --format "{{.ID}}")"
     ' -- "$HARNESS_DIR/lib.sh" "$HARNESS_DIR/outer.sh" "$TESTS_DIR/daemon.sh" "$TEST_DAEMON_DIR/tmp" 2>&1
@@ -276,7 +280,11 @@ EOF
 
   expect_code "f2_private_test_env: exits 0 under exported DOCKER_CONTEXT" 0 "$rc" "$out"
   expect_contains "f2_private_test_env: DOCKER_CONTEXT unset" "$out" "CTX="
+  expect_contains "f2_private_test_env: BUILDX_CONFIG unset" "$out" "BXCFG="
+  expect_contains "f2_private_test_env: BUILDX_BUILDER unset" "$out" "BXBLD="
   expect_not_contains "f2_private_test_env: not using sentinel config" "$out" "$sent_home/.docker"
+  expect_not_contains "f2_private_test_env: not using sentinel buildx config" "$out" "$sent_home/buildx-sentinel"
+  expect_not_contains "f2_private_test_env: not using sentinel buildx builder" "$out" "remote-sentinel-builder"
   expect_contains "f2_private_test_env: talks to disposable daemon ID" "$out" "ID=${TEST_DAEMON_ID:-__MISSING__}"
   expect_code "f2_private_test_env: sentinel cred helper not called" 0 "$([[ -f "$marker" ]] && echo 1 || echo 0)" "$out"
   expect_eq "f2_private_test_env: sentinel config untouched" "$sha_before" "$(sha256sum "$sent_home/.docker/config.json" | awk '{print $1}')"
@@ -1551,7 +1559,7 @@ EOF
 
   cat > "$shim/docker" <<EOF
 #!/usr/bin/env bash
-printf '%s|%s|%s|%s\n' "\${DOCKER_HOST:-}" "\${DOCKER_CONFIG:-}" "\${DOCKER_CONTEXT:-}" "\$*" >> "$log"
+printf '%s|%s|%s|%s|%s|%s\n' "\${DOCKER_HOST:-}" "\${DOCKER_CONFIG:-}" "\${DOCKER_CONTEXT:-}" "\${BUILDX_CONFIG:-}" "\${BUILDX_BUILDER:-}" "\$*" >> "$log"
 exec "$REAL_DOCKER" "\$@"
 EOF
   chmod +x "$shim/docker"
@@ -1559,7 +1567,9 @@ EOF
   local -a extra=()
   [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
   local out rc=0
-  out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" HOME="$sent_home" DOCKER_CONTEXT="nowhere" PATH="$shim:$PATH" \
+  out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" HOME="$sent_home" DOCKER_CONTEXT="nowhere" \
+    BUILDX_CONFIG="$sent_home/buildx-sentinel" BUILDX_BUILDER="remote-sentinel-builder" \
+    PATH="$shim:$PATH" \
     bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || rc=$?
 
   expect_code "private_config: exits 0" 0 "$rc" "$out"
@@ -1569,15 +1579,15 @@ EOF
   expect_eq "private_config: sentinel config.json untouched" "$sha_before" "$sha_after"
 
   local total=0 bad_lines=""
-  local l_host l_cfg l_ctx l_cmd
-  while IFS='|' read -r l_host l_cfg l_ctx l_cmd; do
+  local l_host l_cfg l_ctx l_bxcfg l_bxbld l_cmd
+  while IFS='|' read -r l_host l_cfg l_ctx l_bxcfg l_bxbld l_cmd; do
     total=$((total + 1))
-    if [[ "$l_host" != "$DOCKER_HOST" || -n "$l_ctx" || "$l_cfg" != "$TEST_DAEMON_DIR/tmp/"*"/docker-config" ]]; then
-      bad_lines="${bad_lines}[host=$l_host cfg=$l_cfg ctx=$l_ctx cmd=$l_cmd] "
+    if [[ "$l_host" != "$DOCKER_HOST" || -n "$l_ctx" || -n "$l_bxcfg" || -n "$l_bxbld" || "$l_cfg" != "$TEST_DAEMON_DIR/tmp/"*"/docker-config" ]]; then
+      bad_lines="${bad_lines}[host=$l_host cfg=$l_cfg ctx=$l_ctx bxcfg=$l_bxcfg bxbld=$l_bxbld cmd=$l_cmd] "
     fi
   done < "$log"
   expect_code "private_config: logged at least one docker call" 1 "$((total > 0 ? 1 : 0))" "total=$total"
-  expect_eq "private_config: every call uses caller host, unset context, and private config" "" "$bad_lines"
+  expect_eq "private_config: every call uses caller host, private config, and unset context/buildx" "" "$bad_lines"
 }
 
 test_builder_falls_back_when_buildkit_exported_without_buildx() {

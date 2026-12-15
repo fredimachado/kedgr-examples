@@ -43,10 +43,10 @@ machine.
   failures are reported and never block container or volume removal. Passing
   runs leave no log directory behind.
 - **Private Docker client config and builder fallback.** `outer_env` requires
-  `DOCKER_HOST` to be set (it never reads contexts from `~/.docker/config.json`)
-  and points `DOCKER_CONFIG` and `HOME` at empty per-run directories. When
-  `docker buildx version` is unavailable under that empty config, `runner_image`
-  falls back to `DOCKER_BUILDKIT=0`.
+  `DOCKER_HOST` to be set, unsets `DOCKER_CONTEXT`, `BUILDX_CONFIG`, and
+  `BUILDX_BUILDER`, and points `DOCKER_CONFIG` and `HOME` at empty per-run
+  directories. When `docker buildx version` is unavailable under that empty
+  config, `runner_image` falls back to `DOCKER_BUILDKIT=0`.
 - **Disjoint subnets across all nesting levels.**
   - Disposable test daemon (`harness/tests/daemon.sh`): `172.22.0.0/24` (`docker0`), `172.23.0.0/16` (pool)
   - Level 1 run daemon (`harness/outer.sh`): `172.24.0.0/24` (`docker0`), `172.25.0.0/16` (pool)

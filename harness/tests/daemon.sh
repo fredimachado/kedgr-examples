@@ -106,6 +106,8 @@ test_daemon_stop() {
     if ! DOCKER_HOST="$TEST_DAEMON_CALLER_HOST" \
       DOCKER_CONFIG="$TEST_DAEMON_CALLER_CFG" \
       DOCKER_CONTEXT="" \
+      BUILDX_CONFIG="" \
+      BUILDX_BUILDER="" \
       runner_image_cleanup "$TEST_DAEMON_IMG_ID" "$TEST_DAEMON_BUILD_TOKEN"; then
       rc=1
     fi

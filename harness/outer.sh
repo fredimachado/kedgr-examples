@@ -53,7 +53,7 @@ validate_run_id() {
 outer_env() {
   local folder="$1"
   [[ -n "${DOCKER_HOST:-}" ]] || die "DOCKER_HOST must be set (docker contexts from user config are not read)"
-  unset DOCKER_CONTEXT
+  unset DOCKER_CONTEXT BUILDX_CONFIG BUILDX_BUILDER
   mkdir -p "$folder/docker-config" "$folder/home"
   export DOCKER_CONFIG
   DOCKER_CONFIG="$(host_path "$folder/docker-config")"
