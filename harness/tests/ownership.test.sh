@@ -7,7 +7,6 @@ HARNESS_DIR="$(cd "$TESTS_DIR/.." && pwd)"
 export REPO_ROOT
 REPO_ROOT="$(cd "$HARNESS_DIR/.." && pwd)"
 
-# Fail immediately if core H1 files do not exist yet (tests-first red check).
 for req in lib.sh outer.sh inner.sh run.sh servers.sh; do
   if [[ ! -f "$HARNESS_DIR/$req" ]]; then
     echo "FAIL: missing required file $HARNESS_DIR/$req" >&2
@@ -25,7 +24,6 @@ source "$TESTS_DIR/daemon.sh"
 CALLER_HOST="${DOCKER_HOST:-}"
 REAL_DOCKER="$(command -v docker)"
 
-# Helpers for disposable-daemon fixtures and assertions.
 TEST_ROOT=""
 BUNDLE_DIR=""
 SCENARIOS_TMP=""
@@ -57,7 +55,11 @@ prepare_rootfs_bundle() {
     cp -- "$HARNESS_TEST_ROOTFS" "$out/runner/rootfs.tar"
     (cd "$out/runner" && sha256sum rootfs.tar | sed 's/ \*/  /' > rootfs.sha256)
   else
-    local id
+    local before_f="$TEST_ROOT/export-before.txt" id
+    (
+      DOCKER_HOST="$CALLER_HOST" outer_env "$TEST_ROOT/export-env"
+      runner_image_record_before "$before_f"
+    )
     id="$(
       DOCKER_HOST="$CALLER_HOST" outer_env "$TEST_ROOT/export-env"
       DOCKER_HOST="$CALLER_HOST" runner_image
@@ -65,14 +67,13 @@ prepare_rootfs_bundle() {
     (
       DOCKER_HOST="$CALLER_HOST" outer_env "$TEST_ROOT/export-env"
       runner_rootfs_export "$id" "$out"
+      runner_image_cleanup "$id" "$before_f"
     )
   fi
 }
 
-run_args_for_mode() {
-  if [[ -n "${HARNESS_TEST_ROOTFS:-}" ]]; then
-    printf '%s\n' "--images" "$BUNDLE_DIR"
-  fi
+is_full_cid() {
+  [[ "$1" =~ ^[0-9a-f]{64}$ ]]
 }
 
 # ============================================================================
@@ -137,6 +138,451 @@ test_ssh_wrapper_uses_only_the_run_config() {
 # Group 2: Tests on the disposable daemon (Linux only; skipped on Docker Desktop)
 # ============================================================================
 
+# F1: Unsafe HARNESS_RUN_ID rejected before any docker call; foreign cid/config untouched.
+test_rejects_unsafe_harness_run_id() {
+  local img victim_cid
+  img="$(import_tiny_image "h1test-f1-victim:1" "f1-victim")"
+  victim_cid="$(docker create --name kx-f1victim "$img" /bin/true)"
+
+  local base="$TEST_DAEMON_DIR/tmp/f1-base"
+  local foreign="$base/foreign"
+  mkdir -p "$foreign/docker-config"
+  printf '%s' "$victim_cid" > "$foreign/cid"
+  printf '{"currentContext":"foreign-sentinel"}\n' > "$foreign/docker-config/config.json"
+  local cfg_sha
+  cfg_sha="$(sha256sum "$foreign/docker-config/config.json" | awk '{print $1}')"
+
+  local shim="$TEST_DAEMON_DIR/tmp/shim-f1" log="$TEST_DAEMON_DIR/tmp/f1.log"
+  mkdir -p "$shim"
+  cat > "$shim/docker" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$log"
+exec "$REAL_DOCKER" "\$@"
+EOF
+  chmod +x "$shim/docker"
+  : > "$log"
+
+  local -a extra=()
+  [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
+
+  local bad
+  for bad in "../foreign" "kx-a/b" "notkx-1234" "kx-.." "kx-bad space"; do
+    local out rc=0
+    out="$(TMPDIR="$base" HARNESS_RUN_ID="$bad" PATH="$shim:$PATH" bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || rc=$?
+    expect_code "f1_unsafe_run_id ($bad): exit 2" 2 "$rc" "$out"
+  done
+
+  expect_eq "f1_unsafe_run_id: zero docker calls" "" "$(cat "$log")"
+  expect_eq "f1_unsafe_run_id: foreign container still exists" "$victim_cid" "$(complete_listing docker ps -aq --no-trunc --filter "id=$victim_cid")"
+  expect_eq "f1_unsafe_run_id: foreign cid untouched" "$victim_cid" "$(cat "$foreign/cid")"
+  expect_eq "f1_unsafe_run_id: foreign config untouched" "$cfg_sha" "$(sha256sum "$foreign/docker-config/config.json" | awk '{print $1}')"
+
+  docker rm --force --volumes "$victim_cid" >/dev/null 2>&1 || true
+  docker rmi "$img" >/dev/null 2>&1 || true
+}
+
+# F2: Test process establishes private Docker env, ignores DOCKER_CONTEXT, verifies daemon ID.
+test_f2_private_test_env_ignores_context() {
+  local sent_home="$TEST_DAEMON_DIR/tmp/f2-sentinel-home"
+  local marker="$TEST_DAEMON_DIR/tmp/f2-cred-called"
+  local shim="$TEST_DAEMON_DIR/tmp/shim-f2"
+  mkdir -p "$sent_home/.docker" "$shim"
+  rm -f "$marker"
+
+  cat > "$sent_home/.docker/config.json" <<'EOF'
+{
+  "credsStore": "f2sentinel",
+  "currentContext": "h1test-nonexistent-remote"
+}
+EOF
+  local sha_before
+  sha_before="$(sha256sum "$sent_home/.docker/config.json" | awk '{print $1}')"
+
+  cat > "$shim/docker-credential-f2sentinel" <<EOF
+#!/bin/sh
+echo called > "$marker"
+exit 1
+EOF
+  chmod +x "$shim/docker-credential-f2sentinel"
+
+  local out rc=0
+  out="$(
+    HOME="$sent_home" \
+    DOCKER_CONTEXT="h1test-nonexistent-remote" \
+    DOCKER_HOST="$DOCKER_HOST" \
+    PATH="$shim:$PATH" \
+    bash -eu -c '
+      source "$1"
+      source "$2"
+      source "$3"
+      declare -F test_env_init >/dev/null || { echo "missing test_env_init" >&2; exit 1; }
+      tdir="$(mktemp -d "$4/f2-priv.XXXXXX")"
+      trap "rm -rf -- \"$tdir\"" EXIT
+      test_env_init "$tdir"
+      printf "CTX=%s\n" "${DOCKER_CONTEXT:-}"
+      printf "CFG=%s\n" "${DOCKER_CONFIG:-}"
+      printf "ID=%s\n" "$(docker info --format "{{.ID}}")"
+    ' -- "$HARNESS_DIR/lib.sh" "$HARNESS_DIR/outer.sh" "$TESTS_DIR/daemon.sh" "$TEST_DAEMON_DIR/tmp" 2>&1
+  )" || rc=$?
+
+  expect_code "f2_private_test_env: exits 0 under exported DOCKER_CONTEXT" 0 "$rc" "$out"
+  expect_contains "f2_private_test_env: DOCKER_CONTEXT unset" "$out" "CTX="
+  expect_not_contains "f2_private_test_env: not using sentinel config" "$out" "$sent_home/.docker"
+  expect_contains "f2_private_test_env: talks to disposable daemon ID" "$out" "ID=${TEST_DAEMON_ID:-__MISSING__}"
+  expect_code "f2_private_test_env: sentinel cred helper not called" 0 "$([[ -f "$marker" ]] && echo 1 || echo 0)" "$out"
+  expect_eq "f2_private_test_env: sentinel config untouched" "$sha_before" "$(sha256sum "$sent_home/.docker/config.json" | awk '{print $1}')"
+}
+
+# F3: Disposable daemon arms cleanup on CID file before create and cleans up when start fails.
+test_f3_disposable_daemon_cleans_up_when_start_fails() {
+  local before_ps before_vol
+  before_ps="$(complete_listing docker ps -aq --no-trunc | sort)"
+  before_vol="$(complete_listing docker volume ls -q | sort)"
+
+  local out rc=0
+  out="$(
+    DOCKER_HOST="$DOCKER_HOST" \
+    HARNESS_TEST_ROOTFS="${HARNESS_TEST_ROOTFS:-$BUNDLE_DIR/runner/rootfs.tar}" \
+    TEST_DAEMON_CMD="/nonexistent-binary-f3" \
+    bash -eu -c '
+      HARNESS_DIR="$1"
+      source "$1/lib.sh"
+      source "$1/outer.sh"
+      source "$2"
+      test_daemon_start --offline
+    ' -- "$HARNESS_DIR" "$TESTS_DIR/daemon.sh" 2>&1
+  )" || rc=$?
+
+  expect_code "f3_disposable_start_fail: exits non-zero" 1 "$((rc != 0 ? 1 : 0))" "$out"
+  local after_ps after_vol
+  after_ps="$(complete_listing docker ps -aq --no-trunc | sort)"
+  after_vol="$(complete_listing docker volume ls -q | sort)"
+  expect_eq "f3_disposable_start_fail: created container cleaned up" "$before_ps" "$after_ps"
+  expect_eq "f3_disposable_start_fail: anonymous volume cleaned up" "$before_vol" "$after_vol"
+
+  # Defensive cleanup if test failed RED before F3 fix so subsequent tests start clean
+  if [[ "$before_ps" != "$after_ps" ]]; then
+    local leaked
+    while IFS= read -r leaked; do
+      [[ -n "$leaked" ]] && docker rm --force --volumes "$leaked" >/dev/null 2>&1 || true
+    done < <(comm -13 <(printf '%s\n' "$before_ps" | grep -v '^$') <(printf '%s\n' "$after_ps" | grep -v '^$'))
+  fi
+}
+
+# F4: Cleanup removes only a directory created by this invocation; inherited vars cleared.
+test_f4_cleanup_never_deletes_inherited_run_base_dir() {
+  local sentinel="$TEST_DAEMON_DIR/tmp/f4-inherited-sentinel"
+  mkdir -p "$sentinel"
+  echo "must-survive" > "$sentinel/keep.txt"
+
+  local img_id
+  img_id="$(
+    outer_env "$TEST_DAEMON_DIR/tmp/f4-env"
+    if [[ -n "${HARNESS_TEST_ROOTFS:-}" ]]; then
+      runner_image "$BUNDLE_DIR"
+    else
+      runner_image
+    fi
+  )"
+
+  local rdir="$TEST_DAEMON_DIR/tmp/f4-run"
+  mkdir -p "$rdir/logs"
+  local rc=0
+  # Direct run_claim with inherited RUN_BASE_DIR and RUN_OWNED_DIR pointing to sentinel
+  (
+    export RUN_BASE_DIR="$sentinel"
+    export RUN_OWNED_DIR="$sentinel"
+    # Re-source outer.sh to verify inherited lifecycle variables are cleared at source/claim
+    # shellcheck source=../outer.sh
+    source "$HARNESS_DIR/outer.sh"
+    export RUN_ID="kx-f4claim1"
+    export TOKEN="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    export RUN_DIR="$rdir"
+    export HARNESS_KEEP=0
+    outer_env "$rdir"
+    run_claim "$img_id"
+  ) || rc=$?
+
+  expect_code "f4_inherited_dir: run_claim exits 0" 0 "$rc" ""
+  expect_code "f4_inherited_dir: sentinel dir still exists" 1 "$([[ -f "$sentinel/keep.txt" ]] && echo 1 || echo 0)" "$sentinel"
+
+  # Also verify run.sh ignores inherited RUN_BASE_DIR/RUN_OWNED_DIR
+  mkdir -p "$sentinel"
+  echo "must-survive-2" > "$sentinel/keep.txt"
+  local -a extra=()
+  [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
+  local out2 rc2=0
+  out2="$(TMPDIR="$TEST_DAEMON_DIR/tmp" RUN_BASE_DIR="$sentinel" RUN_OWNED_DIR="$sentinel" \
+    bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || rc2=$?
+  expect_code "f4_inherited_dir (run.sh): exits 0" 0 "$rc2" "$out2"
+  expect_code "f4_inherited_dir (run.sh): sentinel dir still exists" 1 "$([[ -f "$sentinel/keep.txt" ]] && echo 1 || echo 0)" "$sentinel"
+  docker rmi "$img_id" >/dev/null 2>&1 || true
+}
+
+# F5a: Cancellation during a controlled in-flight docker create settles create and cleans up.
+test_f5_term_during_inflight_create_cleans_up() {
+  local shim="$TEST_DAEMON_DIR/tmp/shim-f5-create"
+  local inflight="$TEST_DAEMON_DIR/tmp/f5-inflight"
+  local release="$TEST_DAEMON_DIR/tmp/f5-release"
+  mkdir -p "$shim"
+  rm -f "$inflight" "$release"
+
+  cat > "$shim/docker" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "run" ]]; then
+  trap '' TERM
+  touch "$inflight"
+  for _ in \$(seq 1 60); do
+    [[ -f "$release" ]] && break
+    sleep 0.1
+  done
+  # Simulate real docker CLI whose --cidfile fd is already open before POST /containers/create settles.
+  for ((i=1; i<=\$#; i++)); do
+    if [[ "\${!i}" == "--cidfile" ]]; then
+      next=\$((i+1))
+      mkdir -p "\$(dirname "\${!next}")"
+    fi
+  done
+  exec "$REAL_DOCKER" "\$@"
+fi
+exec "$REAL_DOCKER" "\$@"
+EOF
+  chmod +x "$shim/docker"
+
+  local before_ps before_vol
+  before_ps="$(complete_listing docker ps -aq --no-trunc | sort)"
+  before_vol="$(complete_listing docker volume ls -q | sort)"
+
+  local -a extra=()
+  [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
+  TMPDIR="$TEST_DAEMON_DIR/tmp" PATH="$shim:$PATH" \
+    bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop >"$TEST_DAEMON_DIR/tmp/f5a.out" 2>&1 &
+  local rpid=$!
+
+  local reached=0 i
+  for i in $(seq 1 100); do
+    if [[ -f "$inflight" ]]; then
+      reached=1
+      break
+    fi
+    sleep 0.1
+  done
+  expect_code "f5_inflight_create: docker run entered in-flight window" 1 "$reached" "$(cat "$TEST_DAEMON_DIR/tmp/f5a.out")"
+
+  kill -TERM "$rpid"
+  sleep 0.4
+  touch "$release"
+
+  local rc=0
+  wait "$rpid" || rc=$?
+  # Brief pause to detect any leaked container created by an orphaned docker run
+  sleep 0.5
+
+  local after_ps after_vol
+  after_ps="$(complete_listing docker ps -aq --no-trunc | sort)"
+  after_vol="$(complete_listing docker volume ls -q | sort)"
+  expect_code "f5_inflight_create: exits non-zero" 1 "$((rc != 0 ? 1 : 0))" "rc=$rc"
+  expect_eq "f5_inflight_create: zero leaked containers" "$before_ps" "$after_ps"
+  expect_eq "f5_inflight_create: zero leaked volumes" "$before_vol" "$after_vol"
+
+  if [[ "$before_ps" != "$after_ps" ]]; then
+    local leaked
+    while IFS= read -r leaked; do
+      [[ -n "$leaked" ]] && docker rm --force --volumes "$leaked" >/dev/null 2>&1 || true
+    done < <(comm -13 <(printf '%s\n' "$before_ps" | grep -v '^$') <(printf '%s\n' "$after_ps" | grep -v '^$'))
+  fi
+}
+
+# F5b: Repeated signals during cleanup do not interrupt cleanup or cause parent to exit early.
+test_f5_repeated_signals_during_cleanup_finish_cleanup() {
+  mkdir -p "$SCENARIOS_TMP"
+  cat > "$SCENARIOS_TMP/f5-slow.sh" <<'EOF'
+#!/usr/bin/env bash
+touch /logs/ready
+sleep 30
+EOF
+
+  local shim="$TEST_DAEMON_DIR/tmp/shim-f5-cleanup"
+  local in_rm="$TEST_DAEMON_DIR/tmp/f5-in-rm"
+  local rm_done="$TEST_DAEMON_DIR/tmp/f5-rm-done"
+  mkdir -p "$shim"
+  rm -f "$in_rm" "$rm_done"
+
+  cat > "$shim/docker" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "rm" ]]; then
+  touch "$in_rm"
+  sleep 1.2
+  "$REAL_DOCKER" "\$@"
+  rc=\$?
+  touch "$rm_done"
+  exit \$rc
+fi
+exec "$REAL_DOCKER" "\$@"
+EOF
+  chmod +x "$shim/docker"
+
+  local -a extra=()
+  [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
+  TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" PATH="$shim:$PATH" \
+    bash "$HARNESS_DIR/run.sh" "${extra[@]}" f5-slow >"$TEST_DAEMON_DIR/tmp/f5b.out" 2>&1 &
+  local rpid=$!
+
+  local found_cid="" ready=0 i
+  for i in $(seq 1 60); do
+    found_cid="$(docker ps -q --no-trunc --filter 'label=kedgr-examples.harness.token' | head -n1)"
+    if [[ -n "$found_cid" ]] && docker exec "$found_cid" test -f /logs/ready >/dev/null 2>&1; then
+      ready=1
+      break
+    fi
+    sleep 0.5
+  done
+  expect_code "f5_cleanup_signals: reached ready" 1 "$ready" "$(cat "$TEST_DAEMON_DIR/tmp/f5b.out")"
+
+  kill -TERM "$rpid"
+  local entered_rm=0
+  for i in $(seq 1 60); do
+    if [[ -f "$in_rm" ]]; then
+      entered_rm=1
+      break
+    fi
+    sleep 0.1
+  done
+  expect_code "f5_cleanup_signals: entered cleanup rm" 1 "$entered_rm" "$(cat "$TEST_DAEMON_DIR/tmp/f5b.out")"
+
+  # Send two more signals while cleanup is in progress
+  kill -TERM "$rpid" 2>/dev/null || true
+  sleep 0.2
+  kill -TERM "$rpid" 2>/dev/null || true
+
+  local rc=0
+  wait "$rpid" || rc=$?
+
+  # Immediately upon parent exit, rm_done MUST already exist and container MUST be gone
+  expect_code "f5_cleanup_signals: parent waited until rm finished" 1 "$([[ -f "$rm_done" ]] && echo 1 || echo 0)" "$(cat "$TEST_DAEMON_DIR/tmp/f5b.out")"
+  expect_eq "f5_cleanup_signals: container gone on parent exit" "" "$(complete_listing docker ps -aq --no-trunc --filter "id=$found_cid")"
+  expect_code "f5_cleanup_signals: exits non-zero" 1 "$((rc != 0 ? 1 : 0))" "rc=$rc"
+}
+
+# F6: Scenario exiting 137 on its own does not abort the scenario loop.
+test_f6_scenario_exiting_137_runs_next_scenario() {
+  mkdir -p "$SCENARIOS_TMP"
+  cat > "$SCENARIOS_TMP/exits-137.sh" <<'EOF'
+#!/usr/bin/env bash
+exit 137
+EOF
+
+  local -a extra=()
+  [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
+  local out rc=0
+  out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" \
+    bash "$HARNESS_DIR/run.sh" "${extra[@]}" exits-137 noop 2>&1)" || rc=$?
+
+  expect_code "f6_exit_137: overall exit 1" 1 "$rc" "$out"
+  expect_contains "f6_exit_137: reports exits-137 failed" "$out" "FAIL exits-137 (exit 137)"
+  expect_contains "f6_exit_137: next scenario noop still passed" "$out" "PASS noop"
+  expect_eq "f6_exit_137: no containers left" "" "$(complete_listing docker ps -aq)"
+}
+
+# F8: Failed run preserves logs in a private dir and prints path; passing run does not.
+test_f8_failed_run_preserves_logs_and_prints_path() {
+  mkdir -p "$SCENARIOS_TMP"
+  cat > "$SCENARIOS_TMP/fail-with-log.sh" <<'EOF'
+#!/usr/bin/env bash
+echo "diagnostic-payload-f8" > /logs/diag.txt
+exit 1
+EOF
+
+  local logs_root="$TEST_DAEMON_DIR/tmp/f8-failed-logs"
+  mkdir -p "$logs_root"
+
+  local -a extra=()
+  [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
+
+  # Passing run creates no failed-logs entry
+  local pass_out pass_rc=0
+  pass_out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_FAILED_LOGS_DIR="$logs_root" \
+    bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || pass_rc=$?
+  expect_code "f8_logs: passing run exits 0" 0 "$pass_rc" "$pass_out"
+  expect_eq "f8_logs: passing run creates no failed-log dir" "" "$(ls -A "$logs_root")"
+
+  # Failing run preserves logs in a mode-700 dir and prints its path
+  local fail_out fail_rc=0
+  fail_out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_FAILED_LOGS_DIR="$logs_root" HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" \
+    bash "$HARNESS_DIR/run.sh" "${extra[@]}" fail-with-log 2>&1)" || fail_rc=$?
+  expect_code "f8_logs: failing run exits 1" 1 "$fail_rc" "$fail_out"
+  expect_contains "f8_logs: prints saved logs path" "$fail_out" "Failed run logs saved:"
+
+  local saved_dir
+  saved_dir="$(printf '%s\n' "$fail_out" | sed -n 's/^Failed run logs saved: //p' | tail -n1)"
+  expect_code "f8_logs: saved dir exists" 1 "$([[ -n "$saved_dir" && -d "$saved_dir" ]] && echo 1 || echo 0)" "$fail_out"
+  if [[ -n "$saved_dir" && -d "$saved_dir" ]]; then
+    local perms
+    perms="$(stat -c '%a' "$saved_dir" 2>/dev/null || stat -f '%Lp' "$saved_dir")"
+    expect_eq "f8_logs: saved dir is private (700)" "700" "$perms"
+    expect_eq "f8_logs: scenario diag.txt preserved" "diagnostic-payload-f8" "$(cat "$saved_dir/diag.txt" 2>/dev/null || true)"
+    expect_code "f8_logs: runner-dockerd.log captured" 1 "$([[ -s "$saved_dir/runner-dockerd.log" ]] && echo 1 || echo 0)" "$(ls -la "$saved_dir")"
+  fi
+}
+
+# O1: Two runs leave docker images -a unchanged; pre-existing runner image with same ID survives.
+test_o1_runner_image_cleanup_and_preexisting_survival() {
+  local -a extra=()
+  [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
+
+  # Part 1: Starting with no runner image on the disposable daemon, two consecutive runs
+  # leave docker images -a identical to before (each newly-built runner image is removed).
+  local existing_img
+  for existing_img in $(complete_listing docker images -aq --no-trunc); do
+    docker rmi "$existing_img" >/dev/null 2>&1 || true
+  done
+  local before_all
+  before_all="$(complete_listing docker images -aq --no-trunc | sort)"
+  local out1 rc1=0 out2 rc2=0
+  out1="$(TMPDIR="$TEST_DAEMON_DIR/tmp" bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || rc1=$?
+  out2="$(TMPDIR="$TEST_DAEMON_DIR/tmp" bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || rc2=$?
+  expect_code "o1_two_runs: run 1 exits 0" 0 "$rc1" "$out1"
+  expect_code "o1_two_runs: run 2 exits 0" 0 "$rc2" "$out2"
+  local after_all
+  after_all="$(complete_listing docker images -aq --no-trunc | sort)"
+  expect_eq "o1_two_runs: docker images -a identical after two runs" "$before_all" "$after_all"
+
+  # Part 2: An image that existed before the build with the same ID survives.
+  # Legacy builder (DOCKER_BUILDKIT=0) returns the exact same image ID on cache hit.
+  local shim="$TEST_DAEMON_DIR/tmp/shim-o1-legacy"
+  mkdir -p "$shim"
+  cat > "$shim/docker" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "buildx" ]]; then
+  exit 1
+fi
+exec "$REAL_DOCKER" "\$@"
+EOF
+  chmod +x "$shim/docker"
+
+  local pre_id
+  pre_id="$(
+    PATH="$shim:$PATH" outer_env "$TEST_DAEMON_DIR/tmp/o1-pre"
+    if [[ -n "${HARNESS_TEST_ROOTFS:-}" ]]; then
+      PATH="$shim:$PATH" runner_image "$BUNDLE_DIR"
+    else
+      PATH="$shim:$PATH" runner_image
+    fi
+  )"
+  local before_pre
+  before_pre="$(complete_listing docker images -aq --no-trunc | sort)"
+
+  local out3 rc3=0
+  out3="$(TMPDIR="$TEST_DAEMON_DIR/tmp" PATH="$shim:$PATH" bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || rc3=$?
+  expect_code "o1_preexisting: run exits 0" 0 "$rc3" "$out3"
+  local after_pre
+  after_pre="$(complete_listing docker images -aq --no-trunc | sort)"
+  expect_eq "o1_preexisting: pre-existing runner image survives" "$before_pre" "$after_pre"
+  expect_code "o1_preexisting: pre_id still inspectable" 0 "$(docker image inspect "$pre_id" >/dev/null 2>&1 && echo 0 || echo 1)" "$pre_id"
+
+  docker rmi "$pre_id" >/dev/null 2>&1 || true
+}
+
 test_cold_start_builds_runner_on_empty_disposable_daemon() {
   local before_imgs
   before_imgs="$(complete_listing docker images -aq)"
@@ -173,6 +619,7 @@ test_runner_rootfs_export_writes_verified_tar_and_cleans_up() {
   local chk_out rc=0
   chk_out="$(cd "$exp_dir/runner" && sha256sum -c rootfs.sha256 2>&1)" || rc=$?
   expect_code "runner_rootfs_export: checksum verifies" 0 "$rc" "$chk_out"
+  docker rmi "$iid" >/dev/null 2>&1 || true
 }
 
 test_refuses_an_existing_container_name() {
@@ -274,14 +721,17 @@ test_simultaneous_claims_have_one_winner() {
   expect_eq "simultaneous_claims: container is running" "true" "$live_running"
 
   docker rm --force --volumes "$winner_cid" >/dev/null
+  docker rmi "$img_id" >/dev/null 2>&1 || true
 }
 
+# F9: First call right after create fails (sole failure); verify full CID, container, and volumes gone.
 test_a_failure_right_after_the_create_still_cleans_up() {
   local shim="$TEST_DAEMON_DIR/tmp/shim-after-create"
   local state="$TEST_DAEMON_DIR/tmp/after-create.state"
   local cid_copy="$TEST_DAEMON_DIR/tmp/after-create.cid"
+  local vols_copy="$TEST_DAEMON_DIR/tmp/after-create.vols"
   mkdir -p "$shim"
-  rm -f "$state" "$cid_copy"
+  rm -f "$state" "$cid_copy" "$vols_copy"
 
   cat > "$shim/docker" <<EOF
 #!/usr/bin/env bash
@@ -293,13 +743,17 @@ if [[ "\${1:-}" == "run" ]]; then
     if [[ "\$arg" == "--cidfile" ]]; then
       next=\$((i+1))
       cf="\${!next}"
-      [[ -s "\$cf" ]] && cp "\$cf" "$cid_copy"
+      if [[ -s "\$cf" ]]; then
+        cp "\$cf" "$cid_copy"
+        "$REAL_DOCKER" inspect --format '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}{{"\n"}}{{end}}{{end}}' "\$(cat "\$cf")" > "$vols_copy" 2>/dev/null || true
+      fi
     fi
   done
   echo "1" > "$state"
   exit \$rc
 fi
-if [[ -f "$state" && "\${1:-}" == "exec" ]]; then
+if [[ -f "$state" ]] && [[ "\$(cat "$state")" == "1" ]]; then
+  echo "2" > "$state"
   echo "injected failure right after create" >&2
   exit 1
 fi
@@ -310,23 +764,33 @@ EOF
   local -a extra=()
   [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
   local out rc=0
-  out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_DOCKERD_TIMEOUT=2 PATH="$shim:$PATH" bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || rc=$?
+  out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_DOCKERD_TIMEOUT=1 PATH="$shim:$PATH" bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || rc=$?
 
   expect_code "failure_after_create: exits non-zero" 1 "$((rc != 0 ? 1 : 0))" "$out"
   local cid=""
   [[ -s "$cid_copy" ]] && cid="$(cat "$cid_copy")"
-  expect_code "failure_after_create: cid was recorded" 1 "$(( ${#cid} > 0 ? 1 : 0 ))" "$cid"
+  expect_code "failure_after_create: full 64-hex cid recorded" 1 "$(is_full_cid "$cid" && echo 1 || echo 0)" "$cid"
   local insp_rc=0
   docker inspect "$cid" >/dev/null 2>&1 || insp_rc=$?
   expect_code "failure_after_create: container cleaned up" 1 "$((insp_rc != 0 ? 1 : 0))" "cid=$cid"
+
+  local vol_all v leftover=""
+  vol_all="$(complete_listing docker volume ls -q)"
+  while IFS= read -r v; do
+    [[ -z "$v" ]] && continue
+    printf '%s\n' "$vol_all" | grep -Fxq "$v" && leftover="$leftover $v"
+  done < "$vols_copy"
+  expect_eq "failure_after_create: recorded volumes removed" "" "$leftover"
 }
 
-test_a_failed_listing_right_after_the_create_still_cleans_up() {
+# F9: Successful scenario followed by failed cleanup listings (sole failure); container + volumes still removed.
+test_a_failed_listing_during_cleanup_still_cleans_up_and_fails() {
   local shim="$TEST_DAEMON_DIR/tmp/shim-fail-list"
   local state="$TEST_DAEMON_DIR/tmp/fail-list.state"
   local cid_copy="$TEST_DAEMON_DIR/tmp/fail-list.cid"
+  local vols_copy="$TEST_DAEMON_DIR/tmp/fail-list.vols"
   mkdir -p "$shim"
-  rm -f "$state" "$cid_copy"
+  rm -f "$state" "$cid_copy" "$vols_copy"
 
   cat > "$shim/docker" <<EOF
 #!/usr/bin/env bash
@@ -338,20 +802,19 @@ if [[ "\${1:-}" == "run" ]]; then
     if [[ "\$arg" == "--cidfile" ]]; then
       next=\$((i+1))
       cf="\${!next}"
-      [[ -s "\$cf" ]] && cp "\$cf" "$cid_copy"
+      if [[ -s "\$cf" ]]; then
+        cp "\$cf" "$cid_copy"
+        "$REAL_DOCKER" inspect --format '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}{{"\n"}}{{end}}{{end}}' "\$(cat "\$cf")" > "$vols_copy" 2>/dev/null || true
+      fi
     fi
   done
   echo "fail" > "$state"
   exit \$rc
 fi
-if [[ "\${1:-}" == "rm" ]]; then
-  rm -f "$state"
-  exec "$REAL_DOCKER" "\$@"
-fi
 if [[ -f "$state" ]]; then
   case "\${1:-}" in
-    ps|inspect|volume|exec)
-      echo "injected listing failure" >&2
+    ps|inspect|volume)
+      echo "injected cleanup listing failure" >&2
       exit 1
       ;;
   esac
@@ -363,15 +826,24 @@ EOF
   local -a extra=()
   [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
   local out rc=0
-  out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_DOCKERD_TIMEOUT=2 PATH="$shim:$PATH" bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || rc=$?
+  out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" PATH="$shim:$PATH" bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || rc=$?
 
-  expect_code "failed_listing_after_create: exits non-zero" 1 "$((rc != 0 ? 1 : 0))" "$out"
+  expect_code "failed_cleanup_listing: exits non-zero despite passing noop" 1 "$((rc != 0 ? 1 : 0))" "$out"
+  expect_contains "failed_cleanup_listing: failure came from listing" "$out" "injected cleanup listing failure"
   local cid=""
   [[ -s "$cid_copy" ]] && cid="$(cat "$cid_copy")"
-  expect_code "failed_listing_after_create: cid was recorded" 1 "$(( ${#cid} > 0 ? 1 : 0 ))" "$cid"
+  expect_code "failed_cleanup_listing: full 64-hex cid recorded" 1 "$(is_full_cid "$cid" && echo 1 || echo 0)" "$cid"
   local insp_rc=0
   docker inspect "$cid" >/dev/null 2>&1 || insp_rc=$?
-  expect_code "failed_listing_after_create: container gone" 1 "$((insp_rc != 0 ? 1 : 0))" "cid=$cid"
+  expect_code "failed_cleanup_listing: container gone" 1 "$((insp_rc != 0 ? 1 : 0))" "cid=$cid"
+
+  local vol_all v leftover=""
+  vol_all="$(complete_listing docker volume ls -q)"
+  while IFS= read -r v; do
+    [[ -z "$v" ]] && continue
+    printf '%s\n' "$vol_all" | grep -Fxq "$v" && leftover="$leftover $v"
+  done < "$vols_copy"
+  expect_eq "failed_cleanup_listing: recorded volumes gone" "" "$leftover"
 }
 
 test_cleanup_removes_only_this_run_and_adds_one_container() {
@@ -391,10 +863,9 @@ test_cleanup_removes_only_this_run_and_adds_one_container() {
 
   local cid_b vols_b
   cid_b="$(complete_listing docker ps -aq --no-trunc --filter 'name=^/kx-keep0001$')"
-  expect_code "keep_run_B: container exists" 1 "$(( ${#cid_b} > 0 ? 1 : 0 ))" "$out_b"
+  expect_code "keep_run_B: full 64-hex container exists" 1 "$(is_full_cid "$cid_b" && echo 1 || echo 0)" "$out_b"
   vols_b="$(complete_listing docker inspect --format '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}{{"\n"}}{{end}}{{end}}' "$cid_b" | grep -v '^$' | sort)"
 
-  # Check a_run_adds_one_container_and_nothing_named
   local during_ps during_net during_tags during_vol
   during_ps="$(complete_listing docker ps -aq --no-trunc | sort)"
   during_net="$(complete_listing docker network ls --format '{{.ID}} {{.Name}}' | sort)"
@@ -410,7 +881,6 @@ test_cleanup_removes_only_this_run_and_adds_one_container() {
   expect_eq "a_run_adds_one_container: image tags unchanged" "$before_tags" "$during_tags"
   expect_eq "a_run_adds_one_container: volumes only from Mounts" "$vols_b" "$added_vol"
 
-  # Run A to completion; B must survive by exact ID and volume names, A must be gone
   local out_a rc_a=0
   out_a="$(TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_RUN_ID=kx-runa0001 bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || rc_a=$?
   expect_code "cleanup_only_this_run: run A exits 0" 0 "$rc_a" "$out_a"
@@ -421,8 +891,10 @@ test_cleanup_removes_only_this_run_and_adds_one_container() {
   after_vol="$(complete_listing docker volume ls -q | sort)"
   expect_eq "cleanup_only_this_run: B volumes survive and A volumes gone" "$during_vol" "$after_vol"
 
-  # Clean up kept run B
+  local img_b
+  img_b="$(docker inspect --format '{{.Image}}' "$cid_b")"
   docker rm --force --volumes "$cid_b" >/dev/null
+  docker rmi "$img_b" >/dev/null 2>&1 || true
 }
 
 test_a_lost_cid_file_is_covered_by_name_and_token() {
@@ -457,9 +929,10 @@ test_a_lost_cid_file_is_covered_by_name_and_token() {
   expect_eq "lost_cid_file: foreign container survives" "$other_cid" "$(complete_listing docker ps -aq --no-trunc --filter 'name=^/kx-lost0002$')"
 
   docker rm --force --volumes "$other_cid" >/dev/null
-  docker rmi "$other_img" >/dev/null 2>&1 || true
+  docker rmi "$other_img" "$img_id" >/dev/null 2>&1 || true
 }
 
+# F9: Require non-empty 64-hex CID before asserting it appears in failed cleanup output.
 test_a_failed_cleanup_fails_the_run() {
   local shim="$TEST_DAEMON_DIR/tmp/shim-fail-rm"
   local cid_copy="$TEST_DAEMON_DIR/tmp/fail-rm.cid"
@@ -497,9 +970,15 @@ EOF
   local cid=""
   [[ -s "$cid_copy" ]] && cid="$(cat "$cid_copy")"
   expect_code "failed_cleanup: exits non-zero" 1 "$((rc != 0 ? 1 : 0))" "$out"
+  expect_code "failed_cleanup: captured full 64-hex container ID" 1 "$(is_full_cid "$cid" && echo 1 || echo 0)" "$cid"
   expect_contains "failed_cleanup: prints container ID" "$out" "$cid"
 
-  [[ -n "$cid" ]] && docker rm --force --volumes "$cid" >/dev/null 2>&1 || true
+  if [[ -n "$cid" ]]; then
+    local img_c
+    img_c="$(docker inspect --format '{{.Image}}' "$cid" 2>/dev/null || true)"
+    docker rm --force --volumes "$cid" >/dev/null 2>&1 || true
+    [[ -n "$img_c" ]] && docker rmi "$img_c" >/dev/null 2>&1 || true
+  fi
 }
 
 test_two_scenarios_get_two_daemons() {
@@ -533,10 +1012,9 @@ EOF
   runs_and_rms="$(grep -E '^(run |rm )' "$log")"
   local run_names
   run_names="$(grep '^run ' "$log" | sed -n 's/.*--name \([^ ]*\).*/\1/p')"
-  local n1 n2
+  local n1 n2 distinct=0
   n1="$(printf '%s\n' "$run_names" | sed -n '1p')"
   n2="$(printf '%s\n' "$run_names" | sed -n '2p')"
-  local distinct=0
   if [[ -n "$n1" && -n "$n2" && "$n1" != "$n2" ]]; then
     distinct=1
   fi
@@ -583,6 +1061,7 @@ EOF
   expect_eq "failed_scenario_next_runs: no containers left" "" "$(complete_listing docker ps -aq)"
 }
 
+# F9: Validate caller DOCKER_HOST and private DOCKER_CONFIG on EVERY logged call.
 test_the_outer_docker_calls_use_a_private_config() {
   local sent_home="$TEST_DAEMON_DIR/tmp/sentinel-home"
   local marker="$TEST_DAEMON_DIR/tmp/sentinel-cred-called"
@@ -610,7 +1089,7 @@ EOF
 
   cat > "$shim/docker" <<EOF
 #!/usr/bin/env bash
-printf 'HOST=%s CFG=%s CMD=%s\n' "\${DOCKER_HOST:-}" "\${DOCKER_CONFIG:-}" "\$*" >> "$log"
+printf '%s|%s|%s|%s\n' "\${DOCKER_HOST:-}" "\${DOCKER_CONFIG:-}" "\${DOCKER_CONTEXT:-}" "\$*" >> "$log"
 exec "$REAL_DOCKER" "\$@"
 EOF
   chmod +x "$shim/docker"
@@ -618,7 +1097,7 @@ EOF
   local -a extra=()
   [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
   local out rc=0
-  out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" HOME="$sent_home" PATH="$shim:$PATH" \
+  out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" HOME="$sent_home" DOCKER_CONTEXT="nowhere" PATH="$shim:$PATH" \
     bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || rc=$?
 
   expect_code "private_config: exits 0" 0 "$rc" "$out"
@@ -626,8 +1105,17 @@ EOF
   local sha_after
   sha_after="$(sha256sum "$sent_home/.docker/config.json" | awk '{print $1}')"
   expect_eq "private_config: sentinel config.json untouched" "$sha_before" "$sha_after"
-  expect_not_contains "private_config: never uses sentinel HOME/.docker" "$(cat "$log")" "$sent_home/.docker"
-  expect_contains "private_config: keeps caller DOCKER_HOST" "$(cat "$log")" "HOST=$DOCKER_HOST "
+
+  local total=0 bad_lines=""
+  local l_host l_cfg l_ctx l_cmd
+  while IFS='|' read -r l_host l_cfg l_ctx l_cmd; do
+    total=$((total + 1))
+    if [[ "$l_host" != "$DOCKER_HOST" || -n "$l_ctx" || "$l_cfg" != "$TEST_DAEMON_DIR/tmp/"*"/docker-config" ]]; then
+      bad_lines="${bad_lines}[host=$l_host cfg=$l_cfg ctx=$l_ctx cmd=$l_cmd] "
+    fi
+  done < "$log"
+  expect_code "private_config: logged at least one docker call" 1 "$((total > 0 ? 1 : 0))" "total=$total"
+  expect_eq "private_config: every call uses caller host, unset context, and private config" "" "$bad_lines"
 }
 
 test_builder_falls_back_when_buildkit_exported_without_buildx() {
@@ -711,23 +1199,14 @@ EOF
     expect_code "no_load_pull_tag (online): exits 0" 0 "$rc" "$out"
   fi
 
-  local calls
-  calls="$(cat "$log")"
-  expect_not_contains "no_load_pull_tag: no load" "$calls" $'\nload '
-  expect_not_contains "no_load_pull_tag: no import" "$calls" $'\nimport '
-  expect_not_contains "no_load_pull_tag: no pull" "$calls" $'\npull '
-  expect_not_contains "no_load_pull_tag: no tag" "$calls" $'\ntag '
   local bad_sub
   bad_sub="$(grep -E '^(load|import|pull|tag) |^build .* (-t|--tag)(=| )' "$log" || true)"
   expect_eq "no_load_pull_tag: no forbidden command or tagged build" "" "$bad_sub"
 }
 
+# F9: Record explicit ready=1, full 64-hex CID, and verify volume removal after SIGTERM.
 test_term_to_run_sh_cleans_up_before_exit() {
   mkdir -p "$SCENARIOS_TMP"
-  local ready_file="$TEST_DAEMON_DIR/tmp/term-ready"
-  local second_file="$TEST_DAEMON_DIR/tmp/term-second"
-  rm -f "$ready_file" "$second_file"
-
   cat > "$SCENARIOS_TMP/slow-term.sh" <<'EOF'
 #!/usr/bin/env bash
 touch /logs/ready
@@ -745,30 +1224,39 @@ EOF
     bash "$HARNESS_DIR/run.sh" "${extra[@]}" slow-term mark-second >"$TEST_DAEMON_DIR/tmp/term.out" 2>&1 &
   local rpid=$!
 
-  local found_cid=""
-  local i
+  local found_cid="" ready=0 vols="" i
   for i in $(seq 1 60); do
-    found_cid="$(docker ps -q --filter 'label=kedgr-examples.harness.token' | head -n1)"
+    found_cid="$(docker ps -q --no-trunc --filter 'label=kedgr-examples.harness.token' | head -n1)"
     if [[ -n "$found_cid" ]] && docker exec "$found_cid" test -f /logs/ready >/dev/null 2>&1; then
+      ready=1
+      vols="$(complete_listing docker inspect --format '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}{{"\n"}}{{end}}{{end}}' "$found_cid")"
       break
     fi
     sleep 0.5
   done
-  expect_code "term_to_run_sh: container reached ready" 1 "$(( ${#found_cid} > 0 ? 1 : 0 ))" "$(cat "$TEST_DAEMON_DIR/tmp/term.out")"
+  expect_code "term_to_run_sh: explicit readiness reached" 1 "$ready" "$(cat "$TEST_DAEMON_DIR/tmp/term.out")"
+  expect_code "term_to_run_sh: full 64-hex cid captured" 1 "$(is_full_cid "$found_cid" && echo 1 || echo 0)" "$found_cid"
 
   kill -TERM "$rpid"
   local rc=0
   wait "$rpid" || rc=$?
 
-  # Immediately after wait returns, container must ALREADY be gone!
-  local remaining
+  local remaining vol_all v leftover=""
   remaining="$(complete_listing docker ps -aq --no-trunc --filter "id=$found_cid")"
+  vol_all="$(complete_listing docker volume ls -q)"
+  while IFS= read -r v; do
+    [[ -z "$v" ]] && continue
+    printf '%s\n' "$vol_all" | grep -Fxq "$v" && leftover="$leftover $v"
+  done <<< "$vols"
+
   expect_code "term_to_run_sh: exits non-zero" 1 "$((rc != 0 ? 1 : 0))" "rc=$rc"
   expect_eq "term_to_run_sh: container cleaned up before exit" "" "$remaining"
+  expect_eq "term_to_run_sh: volumes cleaned up before exit" "" "$leftover"
   expect_eq "term_to_run_sh: no second scenario ran" "" "$(complete_listing docker ps -aq)"
   expect_not_contains "term_to_run_sh: no PASS mark-second" "$(cat "$TEST_DAEMON_DIR/tmp/term.out")" "mark-second"
 }
 
+# F9: Record explicit ready=1, full 64-hex CID, and verify volume removal after SIGINT.
 test_int_stops_the_scenario_loop() {
   mkdir -p "$SCENARIOS_TMP"
   cat > "$SCENARIOS_TMP/slow-int.sh" <<'EOF'
@@ -784,39 +1272,46 @@ EOF
   local -a extra=()
   [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
 
-  # Enable job control briefly so the backgrounded run.sh inherits SIG_DFL for SIGINT
-  # (non-interactive bash otherwise sets SIGINT to SIG_IGN on `&` jobs, which POSIX
-  # forbids a non-interactive child from trapping).
   set -m
   TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" \
     bash "$HARNESS_DIR/run.sh" "${extra[@]}" slow-int should-not-run >"$TEST_DAEMON_DIR/tmp/int.out" 2>&1 &
   local rpid=$!
   set +m
 
-  local found_cid=""
-  local i
+  local found_cid="" ready=0 vols="" i
   for i in $(seq 1 60); do
-    found_cid="$(docker ps -q --filter 'label=kedgr-examples.harness.token' | head -n1)"
+    found_cid="$(docker ps -q --no-trunc --filter 'label=kedgr-examples.harness.token' | head -n1)"
     if [[ -n "$found_cid" ]] && docker exec "$found_cid" test -f /logs/ready >/dev/null 2>&1; then
+      ready=1
+      vols="$(complete_listing docker inspect --format '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}{{"\n"}}{{end}}{{end}}' "$found_cid")"
       break
     fi
     sleep 0.5
   done
-  expect_code "int_stops_loop: container reached ready" 1 "$(( ${#found_cid} > 0 ? 1 : 0 ))" "$(cat "$TEST_DAEMON_DIR/tmp/int.out")"
+  expect_code "int_stops_loop: explicit readiness reached" 1 "$ready" "$(cat "$TEST_DAEMON_DIR/tmp/int.out")"
+  expect_code "int_stops_loop: full 64-hex cid captured" 1 "$(is_full_cid "$found_cid" && echo 1 || echo 0)" "$found_cid"
 
   kill -INT "$rpid"
   local rc=0
   wait "$rpid" || rc=$?
 
-  local remaining
+  local remaining vol_all v leftover=""
   remaining="$(complete_listing docker ps -aq --no-trunc --filter "id=$found_cid")"
+  vol_all="$(complete_listing docker volume ls -q)"
+  while IFS= read -r v; do
+    [[ -z "$v" ]] && continue
+    printf '%s\n' "$vol_all" | grep -Fxq "$v" && leftover="$leftover $v"
+  done <<< "$vols"
+
   expect_code "int_stops_loop: exits non-zero" 1 "$((rc != 0 ? 1 : 0))" "rc=$rc"
   expect_eq "int_stops_loop: container cleaned up before exit" "" "$remaining"
+  expect_eq "int_stops_loop: volumes cleaned up before exit" "" "$leftover"
   expect_not_contains "int_stops_loop: second scenario never started" "$(cat "$TEST_DAEMON_DIR/tmp/int.out")" "should-not-run"
 }
 
 # ============================================================================
-# Group 3: Three-level disjoint subnets check (runs alone on caller's daemon)
+# Group 3: Three-level nesting, two-server connectivity, L3 container, and
+#          complete disjoint subnet listings across L0, L1, and L2 (F7, F10)
 # ============================================================================
 
 cidrs_overlap() {
@@ -844,25 +1339,26 @@ cidrs_overlap() {
 }
 
 test_levels_use_disjoint_subnets() {
-  # Collect L0 subnets on caller's daemon
-  local l0_nets
-  l0_nets="$(
-    for nid in $(DOCKER_HOST="$CALLER_HOST" docker network ls -q --filter driver=bridge); do
-      DOCKER_HOST="$CALLER_HOST" docker network inspect "$nid" \
-        --format 'L0 {{.Name}} {{range .IPAM.Config}}{{.Subnet}} {{end}}'
-    done
-  )"
+  # F10: require complete listing for L0 bridge networks.
+  local l0_ids l0_nets="" nid line
+  l0_ids="$(complete_listing env DOCKER_HOST="$CALLER_HOST" docker network ls -q --filter driver=bridge)"
+  while IFS= read -r nid; do
+    [[ -z "$nid" ]] && continue
+    line="$(complete_listing env DOCKER_HOST="$CALLER_HOST" docker network inspect "$nid" \
+      --format 'L0 {{.Name}} {{range .IPAM.Config}}{{.Subnet}} {{end}}')"
+    l0_nets="${l0_nets}${line}"$'\n'
+  done <<< "$l0_ids"
 
   mkdir -p "$SCENARIOS_TMP"
-  local subnet_out="$TEST_ROOT/subnets.out"
-  rm -f "$subnet_out"
-
   local srv_bundle="$TEST_ROOT/srv-bundle"
   mkdir -p "$srv_bundle/runner"
   cp -- "$BUNDLE_DIR/runner/rootfs.tar" "$srv_bundle/runner/rootfs.tar"
   cp -- "$BUNDLE_DIR/runner/rootfs.sha256" "$srv_bundle/runner/rootfs.sha256"
   if [[ -n "${HARNESS_TEST_SERVER_TAR:-}" ]]; then
     cp -- "$HARNESS_TEST_SERVER_TAR" "$srv_bundle/server.tar"
+  fi
+  if [[ -n "${HARNESS_TEST_APP_TAR:-}" ]]; then
+    cp -- "$HARNESS_TEST_APP_TAR" "$srv_bundle/app.tar"
   fi
 
   cat > "$SCENARIOS_TMP/check-subnets.sh" <<'EOF'
@@ -875,30 +1371,57 @@ if [[ -f /bundle/server.tar ]]; then
   export HARNESS_SERVER_IMAGE="$img"
 fi
 
-server_start sub1
+# F7: Two fixture servers + two-server reachability + L3 app container
+servers_up sub1 sub2
 
-# Trigger L2 default-address-pools by creating a bridge network inside sub1
+ip1="$(server_ip sub1)"
+ip2="$(server_ip sub2)"
+[[ -n "$ip1" && -n "$ip2" ]] || die "missing server IPs"
+
+b12="$(server_root sub1 bash -c "exec 3<>/dev/tcp/$ip2/22 && head -c 20 <&3")"
+b21="$(server_root sub2 bash -c "exec 3<>/dev/tcp/$ip1/22 && head -c 20 <&3")"
+printf 'TCP_1_TO_2=%s\n' "$b12"
+printf 'TCP_2_TO_1=%s\n' "$b21"
+
+# F7: Start a Level-3 app container inside sub1 and assert its output
+if [[ -f /bundle/app.tar ]]; then
+  d exec -i sub1 docker load < /bundle/app.tar >/dev/null
+  app_img="alpine:3.20"
+else
+  app_img="alpine:3.20"
+fi
+l3_out="$(server_root sub1 docker run --rm "$app_img" echo "L3-APP-OK")"
+printf 'L3_OUTPUT=%s\n' "$l3_out"
+
+# F10: Probe both L1 and L2 default address pools with complete listings
+d network create l1-pool-probe >/dev/null
 server_root sub1 docker network create l2-pool-probe >/dev/null
 
-# Print L1 networks
-for nid in $(d network ls -q --filter driver=bridge); do
-  d network inspect "$nid" --format 'L1 {{.Name}} {{range .IPAM.Config}}{{.Subnet}} {{end}}'
-done
+l1_ids="$(complete_listing d network ls -q --filter driver=bridge)"
+while IFS= read -r nid; do
+  [[ -z "$nid" ]] && continue
+  complete_listing d network inspect "$nid" --format 'L1 {{.Name}} {{range .IPAM.Config}}{{.Subnet}} {{end}}'
+  printf '\n'
+done <<< "$l1_ids"
 
-# Print L2 networks inside sub1
-for nid in $(server_root sub1 docker network ls -q --filter driver=bridge); do
-  server_root sub1 docker network inspect "$nid" --format 'L2 {{.Name}} {{range .IPAM.Config}}{{.Subnet}} {{end}}'
-done
+l2_ids="$(complete_listing server_root sub1 docker network ls -q --filter driver=bridge)"
+while IFS= read -r nid; do
+  [[ -z "$nid" ]] && continue
+  complete_listing server_root sub1 docker network inspect "$nid" --format 'L2 {{.Name}} {{range .IPAM.Config}}{{.Subnet}} {{end}}'
+  printf '\n'
+done <<< "$l2_ids"
 
-# Verify SSH wrapper works against sub1
-who="$(server_ssh sub1 id -un)"
-printf 'SSH_USER=%s\n' "$who"
+who1="$(server_ssh sub1 id -un)"
+who2="$(server_ssh sub2 id -un)"
+printf 'SSH_USER_1=%s\n' "$who1"
+printf 'SSH_USER_2=%s\n' "$who2"
 
 server_destroy sub1
+server_destroy sub2
 EOF
 
   local -a extra=()
-  if [[ -n "${HARNESS_TEST_ROOTFS:-}" || -n "${HARNESS_TEST_SERVER_TAR:-}" ]]; then
+  if [[ -n "${HARNESS_TEST_ROOTFS:-}" || -n "${HARNESS_TEST_SERVER_TAR:-}" || -n "${HARNESS_TEST_APP_TAR:-}" ]]; then
     extra=(--images "$srv_bundle")
   fi
 
@@ -910,7 +1433,11 @@ EOF
   )" || rc=$?
 
   expect_code "levels_use_disjoint_subnets: scenario exits 0" 0 "$rc" "$out"
-  expect_contains "levels_use_disjoint_subnets: SSH reaches sub1 as ops" "$out" "SSH_USER=ops"
+  expect_contains "levels_use_disjoint_subnets: SSH reaches sub1 as ops" "$out" "SSH_USER_1=ops"
+  expect_contains "levels_use_disjoint_subnets: SSH reaches sub2 as ops" "$out" "SSH_USER_2=ops"
+  expect_contains "levels_use_disjoint_subnets: sub1 reaches sub2 over TCP" "$out" "TCP_1_TO_2=SSH-2.0-"
+  expect_contains "levels_use_disjoint_subnets: sub2 reaches sub1 over TCP" "$out" "TCP_2_TO_1=SSH-2.0-"
+  expect_contains "levels_use_disjoint_subnets: L3 app container ran inside sub1" "$out" "L3_OUTPUT=L3-APP-OK"
 
   local all_lines
   all_lines="$(
@@ -920,11 +1447,15 @@ EOF
     } | awk 'NF >= 3 { for (i=3; i<=NF; i++) if ($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\/[0-9]+$/) print $1, $2, $i }'
   )"
 
-  local has_l1 has_l2
+  local has_l0 has_l1 has_l2
+  has_l0="$(printf '%s\n' "$all_lines" | grep -c '^L0 ' || true)"
   has_l1="$(printf '%s\n' "$all_lines" | grep -c '^L1 ' || true)"
   has_l2="$(printf '%s\n' "$all_lines" | grep -c '^L2 ' || true)"
-  expect_code "levels_use_disjoint_subnets: observed L1 subnets" 1 "$((has_l1 >= 2 ? 1 : 0))" "$all_lines"
-  expect_code "levels_use_disjoint_subnets: observed L2 subnets" 1 "$((has_l2 >= 2 ? 1 : 0))" "$all_lines"
+  expect_code "levels_use_disjoint_subnets: observed L0 bridge subnet" 1 "$((has_l0 >= 1 ? 1 : 0))" "$all_lines"
+  expect_code "levels_use_disjoint_subnets: observed L1 bridge + servers + pool probe" 1 "$((has_l1 >= 3 ? 1 : 0))" "$all_lines"
+  expect_code "levels_use_disjoint_subnets: observed L2 bridge + pool probe" 1 "$((has_l2 >= 2 ? 1 : 0))" "$all_lines"
+  expect_contains "levels_use_disjoint_subnets: L1 pool probe observed" "$all_lines" "L1 l1-pool-probe "
+  expect_contains "levels_use_disjoint_subnets: L2 pool probe observed" "$all_lines" "L2 l2-pool-probe "
 
   local overlap=""
   local -a lines=()
@@ -962,10 +1493,14 @@ fi
 
 [[ -n "$CALLER_HOST" ]] || die "DOCKER_HOST must be set to run ownership tests"
 
+# F2: Establish private Docker client environment in the test process before first Docker call.
+if declare -F test_env_init >/dev/null 2>&1; then
+  test_env_init "$TEST_ROOT/test-client"
+fi
+
 BUNDLE_DIR="$TEST_ROOT/bundle"
 prepare_rootfs_bundle "$BUNDLE_DIR"
 
-# Start disposable daemon directly (not in a subshell) so TEST_DAEMON_* stay in this shell for cleanup.
 if [[ -n "${HARNESS_TEST_ROOTFS:-}" ]]; then
   test_daemon_start --offline >/dev/null
 else
@@ -973,7 +1508,6 @@ else
 fi
 disp_host="$TEST_DAEMON_HOST"
 
-# Put test bundle and scenarios under TEST_DAEMON_DIR so bind mounts resolve inside disposable daemon
 mkdir -p "$TEST_DAEMON_DIR/tmp/bundle" "$TEST_DAEMON_DIR/tmp/scenarios"
 cp -r "$BUNDLE_DIR/." "$TEST_DAEMON_DIR/tmp/bundle/"
 BUNDLE_DIR="$TEST_DAEMON_DIR/tmp/bundle"
@@ -981,12 +1515,28 @@ SCENARIOS_TMP="$TEST_DAEMON_DIR/tmp/scenarios"
 
 export DOCKER_HOST="$disp_host"
 
+# F2: Verify the test process is talking to the disposable daemon before creating any fixtures.
+if [[ -n "${TEST_DAEMON_ID:-}" ]]; then
+  actual_id="$(docker info --format '{{.ID}}')"
+  expect_eq "f2_disposable_identity: test process talks to disposable daemon" "$TEST_DAEMON_ID" "$actual_id"
+  [[ "$actual_id" == "$TEST_DAEMON_ID" ]] || die "refusing to create fixtures: daemon ID mismatch ($actual_id != $TEST_DAEMON_ID)"
+fi
+
 test_cold_start_builds_runner_on_empty_disposable_daemon
+test_o1_runner_image_cleanup_and_preexisting_survival
+test_rejects_unsafe_harness_run_id
+test_f2_private_test_env_ignores_context
+test_f3_disposable_daemon_cleans_up_when_start_fails
+test_f4_cleanup_never_deletes_inherited_run_base_dir
+test_f5_term_during_inflight_create_cleans_up
+test_f5_repeated_signals_during_cleanup_finish_cleanup
+test_f6_scenario_exiting_137_runs_next_scenario
+test_f8_failed_run_preserves_logs_and_prints_path
 test_runner_rootfs_export_writes_verified_tar_and_cleans_up
 test_refuses_an_existing_container_name
 test_simultaneous_claims_have_one_winner
 test_a_failure_right_after_the_create_still_cleans_up
-test_a_failed_listing_right_after_the_create_still_cleans_up
+test_a_failed_listing_during_cleanup_still_cleans_up_and_fails
 test_cleanup_removes_only_this_run_and_adds_one_container
 test_a_lost_cid_file_is_covered_by_name_and_token
 test_a_failed_cleanup_fails_the_run
@@ -999,7 +1549,7 @@ test_the_callers_daemon_sees_no_load_pull_tag_or_tagged_build
 test_term_to_run_sh_cleans_up_before_exit
 test_int_stops_the_scenario_loop
 
-# Stop disposable daemon before the 3-level subnet test so at most one nested run is active.
+# Stop disposable daemon before the 3-level test so at most one nested run is active.
 BUNDLE_SAVE="$TEST_ROOT/bundle-keep"
 mkdir -p "$BUNDLE_SAVE"
 cp -r "$BUNDLE_DIR/." "$BUNDLE_SAVE/"
