@@ -6,11 +6,21 @@ using System.Text.Json;
 
 namespace Todo.Tests;
 
+/// <summary>
+/// Serializes test classes that build or run the AppHost so aspire commands cannot build apphost.cs at once.
+/// </summary>
+[CollectionDefinition(Name)]
+public sealed class AppHostCollection
+{
+    public const string Name = "apphost";
+}
+
+[Collection(AppHostCollection.Name)]
 public sealed class AppHostGateTests
 {
     internal static readonly TimeSpan Timeout = TimeSpan.FromMinutes(4);
 
-    private static readonly string AppHostPath = Path.GetFullPath(
+    internal static readonly string AppHostPath = Path.GetFullPath(
         Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "AppHost", "apphost.cs"));
 
     [Fact]
@@ -290,6 +300,18 @@ internal sealed class AspireHost : IAsyncDisposable
         }
 
         return new AspireHost(appHostPath, pid);
+    }
+
+    /// <summary>Publishes the AppHost into outputDirectory and returns after a successful exit.</summary>
+    public static async Task PublishAsync(string appHostPath, string outputDirectory, CancellationToken cancellationToken)
+    {
+        var (exit, stdout, stderr) = await RunAspireAsync(
+            ["publish", "--apphost", appHostPath, "-o", outputDirectory, "--non-interactive", "--nologo"],
+            cancellationToken);
+        if (exit != 0)
+        {
+            throw new InvalidOperationException($"aspire publish failed ({exit}): {stdout}\n{stderr}");
+        }
     }
 
     // aspire wait gives up after 120s by default, before the test's own budget runs out. On a cold

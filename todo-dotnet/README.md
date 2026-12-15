@@ -8,7 +8,7 @@ app, it has no hand-written Kedgr manifest. The AppHost generates one with
 [Kedgr.Aspire.Hosting](https://www.nuget.org/packages/Kedgr.Aspire.Hosting) and
 deploys it (see [Deploy with Kedgr](#deploy-with-kedgr)).
 
-This example uses Kedgr.Aspire.Hosting 0.2.0 and
+This example uses Kedgr.Aspire.Hosting 0.3.0 and
 [Kedgr v2.0.0](https://github.com/fredimachado/kedgr/releases/tag/v2.0.0).
 Kedgr was called Berthy up to v1.0.1, and the package
 `Berthy.Aspire.Hosting` up to 0.1.2. To move a machine or a server that
@@ -146,9 +146,10 @@ a Kedgr manifest for the project `todo-dotnet`:
   `wwwroot`, so `web` (the Vite dev server) is not deployed.
 - `postgres` and `redis` become Compose apps. Postgres keeps its data in the
   `todo-pgdata` volume, so it is `stateful`.
-- `migrate` runs and exits, which a Kedgr image app cannot do. The hand-written
-  `AppHost/.kedgr/kedgr.dev.yml` runs `Todo.Api migrate` as the api's
-  `pre_deploy` hook instead.
+- The AppHost declares the api's `migrations` commands for version, apply and
+  revert. Kedgr runs them in one-off api containers and records the schema state.
+  The local `migrate` resource is not deployed, and the hand-written
+  `AppHost/.kedgr/kedgr.dev.yml` contains aliases with no migration hook.
 
 `aspire publish` writes `kedgr.yml` and `compose/` into `AppHost/.kedgr`.
 `aspire deploy` publishes again, builds and pushes the api image, and runs
@@ -174,6 +175,25 @@ Then each deploy is:
 cd todo-dotnet/AppHost
 aspire deploy -o .kedgr
 ```
+
+To revert the api's latest recorded migration:
+
+```powershell
+kedgr rollback api -e dev --revert-schema
+```
+
+Schema rollback requires an `admin` token and can delete data. Before running
+it, use `kedgr history api -e dev` to inspect the latest recorded migration's
+`schema_before`. Kedgr uses that value as the target and runs
+`migrate down-to <target>` from that migration's image. It rolls back the service
+image first when needed. If the previous image is already serving after a failed
+rollout, Kedgr reverts the schema without another image rollback. A target of
+`none` drops the `todos` table and every row.
+
+Deploy an image built from this commit or later with this manifest. Images
+built before `migrate version` existed start their web server when given that
+command, so the deploy waits until the 2-minute migration timeout. `aspire deploy`
+builds the image from the current checkout.
 
 To tear the environment down:
 
