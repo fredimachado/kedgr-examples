@@ -400,27 +400,11 @@ EOF
 }
 
 test_save_output_is_removable_by_caller() {
+  # Success-path chown of --save output is proven only by a native-Linux run with
+  # internet (CI's harness job), where test_save_writes_every_part_of_the_bundle
+  # runs run.sh --save. Disconnected runs skip it via HARNESS_TEST_BUNDLE.
   if [[ -n "${HARNESS_TEST_BUNDLE:-}" && -d "$HARNESS_TEST_BUNDLE" ]]; then
-    # Even when offline, exercise bundle_save ownership on a failure path that writes
-    # partial files (or check via a local-only save of a scratch image) — here test a
-    # local-only noop save? No, bundle_save fetches kedgr online. Verify with a local
-    # file:// HARNESS_KEDGR_URL? Even simpler: test bundle_save failure/chown directly
-    # on a scratch bundle inside a run with HARNESS_SAVE_OWNER set!
-    mkdir -p "$SCENARIOS_TMP"
-    cat > "$SCENARIOS_TMP/chown-save-check.sh" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-out="/harness/home/out-check"
-mkdir -p "$out"
-# Simulate bundle_save writing root-owned files into $out via a failing bundle_save
-# (missing scenario triggers failure after creating kedgr/ or check directly).
-exit 0
-EOF
-    # Run a real `--save` using the offline runner? `--save` needs buildx on host
-    # for runner_build_and_export, so only run full `--save` when online.
-    # For offline WSL, verify _bundle_chown_out directly inside the runner container
-    # via a bind-mounted dir owned by caller (done in test_bundle_save_chown_on_failure).
-    echo "SKIP: test_save_output_is_removable_by_caller (online save skipped: HARNESS_TEST_BUNDLE provided)"
+    echo "SKIP: test_save_output_is_removable_by_caller requires online --save (HARNESS_TEST_BUNDLE provided)"
     return 0
   fi
 
@@ -432,27 +416,39 @@ EOF
   TEST_BUNDLE=""
 }
 
-test_bundle_save_chown_on_success_and_failure() {
-  # Proves H2-1 on both online and offline Linux daemons: a container running as root
-  # that writes files into a bind-mounted host directory via bundle_save chowns them
-  # to HARNESS_SAVE_OWNER so the non-root caller can rm -rf the directory afterward
-  # on both success and failure.
+test_bundle_save_chown_on_failure() {
+  # Proves failure-path chown on both online and offline Linux daemons: entries
+  # written inside /save by bundle_save are chowned to /save's own uid:gid as
+  # seen by the container, never changing /save itself, so the non-root caller
+  # can rm -rf the directory afterward. Success-path chown is proven only by a
+  # native-Linux run with internet (CI's harness job).
   [[ -n "${TEST_BUNDLE:-}" && -d "$TEST_BUNDLE" ]] || die "missing TEST_BUNDLE"
   local probe_dir="$TEST_DAEMON_DIR/tmp/chown-fail-probe"
   rm -rf -- "$probe_dir"
   mkdir -p "$probe_dir"
+  local pre_owner
+  pre_owner="$(stat -c '%u:%g' "$probe_dir")"
 
   mkdir -p "$SCENARIOS_TMP"
   cat > "$SCENARIOS_TMP/chown-fail-scen.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-# Simulate bundle_save writing root-owned files into /save and then failing partway
-# (non-existent scenario after writing kedgr/), with HARNESS_SAVE_OWNER set.
 export HARNESS_BUNDLE_ROOT=/bundle
+
+# 1. Verify _bundle_chown_out preserves the save folder's own owner and chowns
+# only entries inside it to the save folder's uid:gid.
+other_dir="/harness/home/other-owner"
+mkdir -p "$other_dir"
+chown 1234:1234 "$other_dir"
+printf 'root-child\n' > "$other_dir/child.txt"
+_bundle_chown_out "$other_dir"
+expect_eq "bundle_save_fail_chown: save dir own owner unchanged" "1234:1234" "$(stat -c '%u:%g' "$other_dir")"
+expect_eq "bundle_save_fail_chown: child chowned to save dir owner" "1234:1234" "$(stat -c '%u:%g' "$other_dir/child.txt")"
+
+# 2. Verify a failing bundle_save on /save chowns created entries on failure.
 out="/save"
 rc=0
 (
-  # Create a failing scenario with a bad pull after kedgr_fetch succeeds.
   mkdir -p /harness/home/bad-scen
   cat > /harness/home/bad-scen/bad.sh <<'S'
 #!/usr/bin/env bash
@@ -472,7 +468,6 @@ EOF
   out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" \
     HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" \
     HARNESS_SAVE_DIR="$probe_dir" \
-    HARNESS_SAVE_OWNER="$(id -u):$(id -g)" \
     bash -euo pipefail -c '
       source "$1/lib.sh"
       source "$1/outer.sh"
@@ -482,6 +477,10 @@ EOF
       HARNESS_BUNDLE_DIR="$2" run_one "$img" chown-fail-scen
     ' -- "$HARNESS_DIR" "$TEST_BUNDLE" 2>&1)" || rc=$?
   expect_code "bundle_save_fail_chown: probe scenario exits 0" 0 "$rc" "$out"
+
+  local post_owner
+  post_owner="$(stat -c '%u:%g' "$probe_dir")"
+  expect_eq "bundle_save_fail_chown: host save folder owner unchanged" "$pre_owner" "$post_owner"
 
   local rm_out rm_rc=0
   rm_out="$(rm -rf -- "$probe_dir" 2>&1)" || rm_rc=$?
@@ -641,7 +640,7 @@ test_save_writes_every_part_of_the_bundle
 test_with_a_bundle_nothing_is_pulled_built_or_downloaded
 test_a_bundle_without_a_line_of_the_scenario_fails_before_any_load
 test_a_tar_that_differs_from_the_index_is_refused
-test_bundle_save_chown_on_success_and_failure
+test_bundle_save_chown_on_failure
 test_deploy_image_names_a_missing_version
 test_deploy_compose_names_a_missing_reference
 test_deploy_compose_resolves_a_variable_from_env_plain

@@ -88,27 +88,41 @@ test_released_cli_targets_local_and_remote_commands() {
     cli_bin="$KEDGR"
   fi
 
-  HOME="$home_dir" KEDGR="$cli_bin" KEDGR_CONFIG="$cfg" KEDGR_TOKEN_STORE=none \
+  local launcher="$TEST_ROOT/released-kedgr-launcher"
+  local home_log="$TEST_ROOT/released-home-checks.log"
+  : > "$home_log"
+  cat > "$launcher" <<EOF
+#!/usr/bin/env bash
+if [[ "\${HOME:-}" != "$home_dir" ]]; then
+  printf 'FAIL: released CLI invoked with HOME=%q, want %q\n' "\${HOME:-}" "$home_dir" >&2
+  exit 97
+fi
+printf '%s\n' "\$HOME" >> "$home_log"
+exec "$cli_bin" "\$@"
+EOF
+  chmod +x "$launcher"
+
+  HOME="$home_dir" KEDGR="$launcher" KEDGR_CONFIG="$cfg" KEDGR_TOKEN_STORE=none \
     stage_manifest "$REPO_ROOT/todo/.kedgr" "$staged" dev \
       "1|ssh: ubuntu@192.168.50.5|ssh: ops@127.0.0.1" \
       "1|address: 192.168.50.5|address: 127.0.0.1"
 
   local val_out val_rc=0
-  val_out="$(HOME="$home_dir" KEDGR="$cli_bin" KEDGR_CONFIG="$cfg" KEDGR_TOKEN_STORE=none \
+  val_out="$(HOME="$home_dir" KEDGR="$launcher" KEDGR_CONFIG="$cfg" KEDGR_TOKEN_STORE=none \
     k_local "$staged" dev config validate 2>&1)" || val_rc=$?
   expect_code "released_cli: k_local config validate exits 0" 0 "$val_rc" "$val_out"
 
   local show_out show_rc=0
-  show_out="$(HOME="$home_dir" KEDGR="$cli_bin" KEDGR_CONFIG="$cfg" KEDGR_TOKEN_STORE=none \
+  show_out="$(HOME="$home_dir" KEDGR="$launcher" KEDGR_CONFIG="$cfg" KEDGR_TOKEN_STORE=none \
     k_local "$staged" dev config show --json 2>&1)" || show_rc=$?
   expect_code "released_cli: k_local config show --json exits 0" 0 "$show_rc" "$show_out"
   expect_eq "released_cli: config show reports project todo" "todo" "$(jq -r '.project' <<<"$show_out")"
 
   # Reproduce F24: k_env adds --project, which local commands reject with exit 2.
   local f24_val_rc=0 f24_show_rc=0
-  HOME="$home_dir" KEDGR="$cli_bin" KEDGR_CONFIG="$cfg" KEDGR_TOKEN_STORE=none \
+  HOME="$home_dir" KEDGR="$launcher" KEDGR_CONFIG="$cfg" KEDGR_TOKEN_STORE=none \
     k_env todo dev config validate --manifest-dir "$staged" >/dev/null 2>&1 || f24_val_rc=$?
-  HOME="$home_dir" KEDGR="$cli_bin" KEDGR_CONFIG="$cfg" KEDGR_TOKEN_STORE=none \
+  HOME="$home_dir" KEDGR="$launcher" KEDGR_CONFIG="$cfg" KEDGR_TOKEN_STORE=none \
     k_env todo dev config show --manifest-dir "$staged" --json >/dev/null 2>&1 || f24_show_rc=$?
   expect_code "released_cli: F24 k_env config validate exits 2" 2 "$f24_val_rc" ""
   expect_code "released_cli: F24 k_env config show exits 2" 2 "$f24_show_rc" ""
@@ -141,7 +155,7 @@ EOF
   for spec in "${env_cmds[@]}"; do
     read -r -a parts <<< "$spec"
     rc=0
-    out="$(HOME="$home_dir" KEDGR="$cli_bin" KEDGR_CONFIG="$cfg" KEDGR_TOKEN_STORE=none KEDGR_TEST_FAKE_TOKEN="bty.fake" \
+    out="$(HOME="$home_dir" KEDGR="$launcher" KEDGR_CONFIG="$cfg" KEDGR_TOKEN_STORE=none KEDGR_TEST_FAKE_TOKEN="bty.fake" \
       k_env todo dev "${parts[@]}" 2>&1)" || rc=$?
     expect_code "released_cli: k_env $spec exits non-zero (not usage 2)" 1 "$((rc != 0 && rc != 2 ? 1 : 0))" "rc=$rc out=$out"
     expect_contains "released_cli: k_env $spec reached configured endpoint" "$out" "agent connection failed at 127.0.0.1:1: connection refused"
@@ -155,11 +169,15 @@ EOF
   for spec in "${man_cmds[@]}"; do
     read -r -a parts <<< "$spec"
     rc=0
-    out="$(HOME="$home_dir" KEDGR="$cli_bin" KEDGR_CONFIG="$cfg" KEDGR_TOKEN_STORE=none KEDGR_TEST_FAKE_TOKEN="bty.fake" \
+    out="$(HOME="$home_dir" KEDGR="$launcher" KEDGR_CONFIG="$cfg" KEDGR_TOKEN_STORE=none KEDGR_TEST_FAKE_TOKEN="bty.fake" \
       k_man todo dev "$staged" "${parts[@]}" 2>&1)" || rc=$?
     expect_code "released_cli: k_man $spec exits non-zero (not usage 2)" 1 "$((rc != 0 && rc != 2 ? 1 : 0))" "rc=$rc out=$out"
     expect_contains "released_cli: k_man $spec reached configured endpoint" "$out" "agent connection failed at 127.0.0.1:1: connection refused"
   done
+
+  local checked_calls
+  checked_calls="$(wc -l < "$home_log" | tr -d ' ')"
+  expect_code "released_cli: launcher verified private HOME on all 12 invocations" 1 "$((checked_calls == 12 ? 1 : 0))" "checked=$checked_calls"
 }
 
 test_secret_put_names_project_environment_folder_and_registry() {
@@ -442,10 +460,14 @@ exit 255
 EOF
   chmod +x "$shim_fail/ssh"
 
-  cat > "$shim_ok/ssh" <<'EOF'
+  local child_pid_file="$TEST_ROOT/ssh-fwd-child.pid"
+  : > "$child_pid_file"
+  cat > "$shim_ok/ssh" <<EOF
 #!/usr/bin/env bash
-# Simulate ssh -f backgrounding a child that inherits stderr before parent exits 0.
-( sleep 2 ) &
+# Simulate ssh -f backgrounding a long-lived child that inherits stdio before parent exits 0.
+# Child sleeps 30s (longer than the 5s timeout) so a pipe capture hangs and fails.
+sleep 30 &
+printf '%s\n' "\$!" > "$child_pid_file"
 exit 0
 EOF
   chmod +x "$shim_ok/ssh"
@@ -471,6 +493,11 @@ EOF
       server_forward dev1 5000
     ' -- "$HARNESS_DIR" 2>&1
   )" || ok_rc=$?
+  if [[ -s "$child_pid_file" ]]; then
+    local cpid
+    cpid="$(cat "$child_pid_file")"
+    kill "$cpid" 2>/dev/null || true
+  fi
   expect_code "server_forward_ok: returns 0 without hanging" 0 "$ok_rc" "$ok_out"
 }
 
