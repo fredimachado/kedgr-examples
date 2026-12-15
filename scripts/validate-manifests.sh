@@ -34,11 +34,19 @@ is_generated_base_dir() {
 }
 
 failed=0
-found=0
+validated=0
+
+discovery=$(mktemp)
+cleanup() { rm -f "$discovery"; }
+trap cleanup EXIT
 
 # Discover overlays from the files themselves, not from base manifests.
+# A failing find must fail the script (pipefail); do not hide it in
+# process substitution.
+find "$ROOT" -type f -name 'kedgr.*.yml' ! -name 'kedgr.yml' -print0 \
+  | sort -z >"$discovery"
+
 while IFS= read -r -d '' overlay; do
-  found=$((found + 1))
   dir=$(dirname "$overlay")
   base=$(basename "$overlay")
   # kedgr.<env>.yml → env is the middle part.
@@ -55,6 +63,8 @@ while IFS= read -r -d '' overlay; do
     failed=1
     continue
   fi
+
+  validated=$((validated + 1))
 
   set +e
   out=$("$KEDGR_BINARY" config validate -e "$env" --manifest-dir "$dir" 2>&1)
@@ -76,10 +86,10 @@ while IFS= read -r -d '' overlay; do
   fi
 
   echo "$rel $env: valid"
-done < <(find "$ROOT" -type f -name 'kedgr.*.yml' ! -name 'kedgr.yml' -print0 | sort -z)
+done <"$discovery"
 
-if [ "$found" -eq 0 ]; then
-  echo "no overlays found under $ROOT" >&2
+if [ "$validated" -eq 0 ]; then
+  echo "no overlays validated under $ROOT" >&2
   exit 1
 fi
 
