@@ -8,6 +8,7 @@ Docker image.
 | --- | --- |
 | [`todo/`](todo/README.md) | A todo list: a Go API with Postgres and Redis. It is the app the Kedgr [user guide](https://github.com/fredimachado/kedgr/blob/main/docs/user-guide.md) deploys. Run it locally with Docker Compose, deploy it with Kedgr, ship new versions from GitHub Actions. |
 | [`todo-dotnet/`](todo-dotnet/README.md) | The same todo list as an Aspire-first ASP.NET Core API with Postgres, Redis, and a React SPA. Run it locally with Aspire; publish one directory that serves the API and static site. Deploy it with Kedgr through `aspire deploy`. |
+| [`thumbs/`](thumbs/README.md) | A thumbnail service on a two-server cluster: one Go image with `web`, `worker`, and `files` roles plus Redis. Covers node labels and placement, draining a server during a release, S3 volume backups and restores, and optional Cloudflare ingress. |
 | [`adopt/`](adopt/README.md) | Taking over an existing deployment: a `docker stack` service running `todo-api` and a Docker Compose project running Postgres and Redis, adopted into Kedgr without recreating containers, services or volumes. |
 | [`ops/`](ops/README.md) | Supporting services on a dedicated server: a self-hosted S3 store over TLS (`versitygw`), an in-memory Go alert receiver, and an OpenTelemetry Collector with detailed debug logging. |
 
@@ -20,6 +21,7 @@ two servers needs, written as an inventory for
 
 ## How the repository is built and released
 
+- `thumbs.yml` verifies thumbs and `thumbs-release.yml` publishes `ghcr.io/fredimachado/thumbs:v1.0.N` with a `thumbs-v1.0.N` release; workers finish the job in hand on SIGTERM, while a killed worker can leave that job queued.
 - `.github/workflows/ci.yml` runs on every push and pull request: `gofmt`,
   `go vet`, the tests (with Postgres 17 and Redis 7 as services), a Docker
   build for `linux/amd64` and `linux/arm64`, and a check of the Compose files.

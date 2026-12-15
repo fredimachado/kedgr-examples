@@ -1,0 +1,75 @@
+name: thumbs
+on:
+  push:
+    paths:
+      - 'thumbs/**'
+      - '.github/workflows/thumbs.yml'
+  pull_request:
+    paths:
+      - 'thumbs/**'
+      - '.github/workflows/thumbs.yml'
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+concurrency:
+  group: thumbs-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping | grep -q PONG || redis-cli -a ci-only ping | grep -q PONG"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: thumbs/app/go.mod
+          cache-dependency-path: thumbs/app/go.sum
+      - name: Set the disposable Redis password
+        env:
+          REDIS_CONTAINER: ${{ job.services.redis.id }}
+        run: docker exec "$REDIS_CONTAINER" redis-cli CONFIG SET requirepass ci-only
+      - name: Check formatting, vet and tests
+        working-directory: thumbs/app
+        env:
+          TEST_REDIS_ADDR: localhost:6379
+          TEST_REDIS_PASSWORD: ci-only
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -race -count=1 -v ./...
+      - name: Build the standalone image
+        run: docker build --build-arg VERSION=ci --build-arg COMMIT="$GITHUB_SHA" -t thumbs:ci thumbs/app
+      - name: Check image version and web health
+        run: |
+          cleanup() {
+            for file in web.cid files.cid; do
+              if [ -s "$file" ]; then docker stop "$(cat "$file")" > /dev/null; fi
+            done
+          }
+          trap cleanup EXIT
+          test "$(docker run --rm thumbs:ci /app/bin/thumbs version)" = "ci $GITHUB_SHA"
+          docker run --rm -d --cidfile files.cid --network host -e PORT=18081 thumbs:ci /app/bin/files
+          docker run --rm -d --cidfile web.cid --network host \
+            -e REDIS_ADDR=127.0.0.1:6379 -e REDIS_PASSWORD=ci-only \
+            -e FILES_URL=http://127.0.0.1:18081 thumbs:ci
+          curl --retry 10 --retry-connrefused --retry-all-errors --retry-delay 1 -fsS http://127.0.0.1:8080/health > health.json
+          jq -e '.status == "ok" and .version == "ci" and (.replica | length > 0)' health.json
+      - name: Validate Compose
+        env:
+          KEDGR_NETWORK: thumbs-ci
+          REDIS_PASSWORD: ci-only
+        run: |
+          docker compose -f thumbs/compose.dev.yml config --quiet
+          docker compose -f thumbs/.kedgr/deploy/redis.yml config --quiet

@@ -1,0 +1,59 @@
+services:
+  redis:
+    image: redis:7.4-alpine
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-local-only}
+      REDISCLI_AUTH: ${REDIS_PASSWORD:-local-only}
+    command: [sh, -c, 'exec redis-server --requirepass "$$REDIS_PASSWORD" --save "" --appendonly no']
+    healthcheck:
+      test: [CMD-SHELL, 'redis-cli ping | grep -q PONG']
+      interval: 2s
+      timeout: 3s
+      retries: 10
+  files:
+    build:
+      context: ./app
+    command: [/app/bin/files]
+    environment:
+      PORT: "8080"
+      DATA_DIR: /data
+    volumes:
+      - images:/data
+    healthcheck:
+      test: [CMD, /app/bin/healthcheck]
+      interval: 2s
+      timeout: 3s
+      retries: 10
+  worker:
+    build:
+      context: ./app
+    command: [/app/bin/worker]
+    environment:
+      REDIS_ADDR: redis:6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-local-only}
+      FILES_URL: http://files:8080
+    depends_on:
+      redis:
+        condition: service_healthy
+      files:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+    stop_grace_period: 30s
+  web:
+    build:
+      context: ./app
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      PORT: "8080"
+      REDIS_ADDR: redis:6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-local-only}
+      FILES_URL: http://files:8080
+    depends_on:
+      redis:
+        condition: service_healthy
+      files:
+        condition: service_healthy
+volumes:
+  images:

@@ -1,0 +1,5 @@
+# Images for the thumbs cluster scenario.
+build thumbs/app fredimachado/thumbs:v1 VERSION=v1
+build thumbs/app fredimachado/thumbs:v2 VERSION=v2
+pull redis:7.4-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe library/redis:7.4-alpine
+pull alpine/socat:latest@sha256:2443f596b9f49110a2c7de7d55cf64f5398caa1943b9552ff11469afab3137ed alpine/socat:latest

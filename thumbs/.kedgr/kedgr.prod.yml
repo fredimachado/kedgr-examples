@@ -1,0 +1,77 @@
+# Two-server production overlay for thumbs.
+# Replace the placeholder addresses and S3 endpoint with your own.
+# See ../cluster-firewall.md for firewall rules and optional kedgr_address.
+servers:
+  web1:
+    ssh: ops@10.0.0.5
+    address: 10.0.0.5
+    agent: true
+    # Both servers carry tier=worker so draining web2 leaves another matching
+    # server for workers. A third server without this label would keep them off.
+    labels:
+      tier: worker
+  web2:
+    ssh: ops@10.0.0.6
+    address: 10.0.0.6
+    # Do not enable a second Swarm manager in a two-server cluster: two managers
+    # have no quorum advantage over one and tolerate zero manager failures.
+    # Add a third server before uncommenting manager: true here.
+    # manager: true
+    labels:
+      tier: worker
+
+apps:
+  media:
+    roles:
+      web:
+        # Two web replicas on every active server (Swarm global-mode services).
+        placement:
+          every_server: true
+          per_server: 2
+        # To publish the web role through Cloudflare Tunnel, uncomment the
+        # ingress block at the end of this file and uncomment hostnames below:
+        # hostnames: [thumbs.example.com]
+      worker:
+        replicas: 2
+        placement:
+          labels:
+            tier: worker
+      files:
+        # Stateful roles must name one server in a multi-server cluster.
+        # Pinning files and Redis to web1 leaves web2 free to drain.
+        placement:
+          server: web1
+  redis:
+    placement:
+      server: web1
+
+destinations:
+  offsite:
+    type: s3
+    endpoint: https://s3.example.com
+    region: eu-central-1
+    bucket: acme-thumbs-backups
+    access_key_secret: S3_ACCESS_KEY
+    secret_key_secret: S3_SECRET_KEY
+
+backups:
+  files:
+    app: media
+    volume: files
+    schedule: "0 2 * * *"
+    destination: offsite
+    retention:
+      keep: 7
+
+# Managed ingress through a Cloudflare Tunnel (optional).
+# Uncomment this block and `hostnames` under apps.media.roles.web above, set
+# your Cloudflare account ID, and store CLOUDFLARE_API_TOKEN with
+# `kedgr secret set CLOUDFLARE_API_TOKEN -e prod`.
+# ingress:
+#   cloudflare:
+#     account_id: <your Cloudflare account id>
+#     api_token_secret: CLOUDFLARE_API_TOKEN
+#     image: cloudflare/cloudflared:2024.12.2
+#     tunnel: thumbs-prod
+#     placement:
+#       every_server: true
