@@ -3,7 +3,7 @@
 #:package Aspire.Hosting.JavaScript@17.0.0
 #:package Aspire.Hosting.PostgreSQL@17.0.0
 #:package Aspire.Hosting.Redis@17.0.0
-#:package Kedgr.Aspire.Hosting@0.2.0
+#:package Kedgr.Aspire.Hosting@0.3.0
 
 var builder = DistributedApplication.CreateBuilder(args);
 
@@ -32,11 +32,20 @@ var api = builder.AddDotnetProject("api", "../Api/Todo.Api.csproj")
     .WaitFor(database)
     .WaitFor(redis)
     .WithHttpHealthCheck("/health") // Aspire waits on it locally; deployed, it becomes the Kedgr readiness check
-    .WithRemoteImageName("todo-dotnet-api");
+    .WithRemoteImageName("todo-dotnet-api")
+    // Kedgr records schema state from one-off api containers and can restore it on schema rollback.
+    .PublishAsKedgrApp(configure: app => app.Migrations = new()
+    {
+        Version = ["dotnet", "/app/Todo.Api.dll", "migrate", "version"],
+        Apply = ["dotnet", "/app/Todo.Api.dll", "migrate"],
+        Revert = ["dotnet", "/app/Todo.Api.dll", "migrate", "down-to", "{target}"],
+        // Bounds the deploy wait when an older image starts its web server instead of the command.
+        Timeout = "2m",
+    });
 #pragma warning restore ASPIREPIPELINES003
 
-// Deployed, the api image serves the built page from wwwroot and Kedgr runs "migrate" as a pre_deploy hook
-// (kedgr.<env>.yml). migrate and the Vite dev server exist only when the AppHost runs locally.
+// Deployed, the api image serves the built page from wwwroot and Kedgr runs its migration step.
+// The migrate resource and Vite dev server exist only when the AppHost runs locally.
 if (builder.ExecutionContext.IsRunMode)
 {
     // Gate tests: HoldMigrateUntilStarted=true → migrate waits for an explicit start (ColdStart ordering).
