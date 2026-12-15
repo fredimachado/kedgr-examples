@@ -64,12 +64,14 @@ test_volume_restore_safety() {
     || die 'live backups volume lookup failed'
   live=$(_ops_single_line 'live backups volume' "$live")
   before=$(server_root stage1 docker volume inspect --format '{{.Name}}|{{.CreatedAt}}' "$live") || die 'live volume inspect failed'
+  before=$(_todo_stage_volume_meta 'live volume before restore' "$before") || die 'invalid live volume metadata before restore'
   if out=$(k_env todo stage restore "$DUMPS_KEY" --into "$live" 2>&1); then
     die 'restore into live volume unexpectedly succeeded'
   fi
   [[ "$out" == *'target volume already exists; choose an unused name'* ]] || die "unexpected live-volume refusal: $out"
   printf 'live volume restore refused: %s\n' "$out"
   after=$(server_root stage1 docker volume inspect --format '{{.Name}}|{{.CreatedAt}}' "$live") || die 'live volume inspect after refusal failed'
+  after=$(_todo_stage_volume_meta 'live volume after restore' "$after") || die 'invalid live volume metadata after restore'
   _todo_stage_equal 'restore never recreates the live volume' "$before" "$after"
 }
 
@@ -92,7 +94,7 @@ test_predeploy_order() {
   release=$(_todo_stage_release)
   _todo_stage_equal 'pre-deploy release is v1' v1 "$(jq -r .tag <<<"$release")"
   old=$(_todo_stage_replica)
-  _todo_stage_equal 'running API matches v1 full digest' "$(jq -r .digest <<<"$release")" "$(jq -r .image <<<"$old")"
+  _todo_stage_image 'running API matches v1 full digest' "$(jq -r .digest <<<"$release")" "$(jq -r .image <<<"$old")"
   before=$(s3_keys "https://$OPS_ADDR:9000" todo-backups '') || die 'pre-deploy listing failed'
   printf '%s\n' deliberately-wrong-secret | secret_put todo stage "$TODO_DIR" S3_SECRET_KEY
   if out=$(deploy_image todo stage "$TODO_DIR" api v2 2>&1); then
@@ -122,7 +124,7 @@ test_predeploy_order() {
   release=$(_todo_stage_release)
   _todo_stage_equal 'new release is v2' v2 "$(jq -r .tag <<<"$release")"
   current=$(_todo_stage_replica)
-  _todo_stage_equal 'healthy API matches v2 full digest' "$(jq -r .digest <<<"$release")" "$(jq -r .image <<<"$current")"
+  _todo_stage_image 'healthy API matches v2 full digest' "$(jq -r .digest <<<"$release")" "$(jq -r .image <<<"$current")"
   [[ $(jq -r .container_id <<<"$old") != "$(jq -r .container_id <<<"$current")" ]] || die 'successful v2 deploy kept old container'
   expect_code 'pre-deploy backup runs before any container changes' 0 0 ''
 }

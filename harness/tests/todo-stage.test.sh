@@ -84,15 +84,15 @@ test_ops_watch_todo_changes_address() {
   local out rc=0
   out=$(
     set -e
-    peer_fixture 172.26.0.3
-    ops_watch_todo 172.26.0.3
-    printf '{"projects":{"todo":{"environments":{"stage":{"url":"http://172.26.0.4:7710"}}}}}' > "$KEDGR_CONFIG"
-    ops_watch_todo 172.26.0.4
-    [[ $(cat "$TEST_ROOT/stored") == http://172.26.0.4:7710 ]]
-    [[ $(cat "$OPS_DIR/peer") == http://172.26.0.4:7710 ]]
-    grep -Fx 'validate http://172.26.0.4:7710' "$TEST_ROOT/calls"
-    grep -Fx 'apply http://172.26.0.4:7710' "$TEST_ROOT/calls"
-    grep -F 'http://172.26.0.4:7710/healthz' "$TEST_ROOT/calls"
+    peer_fixture 172.26.0.3 || exit 1
+    ops_watch_todo 172.26.0.3 || exit 1
+    printf '{"projects":{"todo":{"environments":{"stage":{"url":"http://172.26.0.4:7710"}}}}}' > "$KEDGR_CONFIG" || exit 1
+    ops_watch_todo 172.26.0.4 || exit 1
+    [[ $(cat "$TEST_ROOT/stored") == http://172.26.0.4:7710 ]] || exit 1
+    [[ $(cat "$OPS_DIR/peer") == http://172.26.0.4:7710 ]] || exit 1
+    grep -Fx 'validate http://172.26.0.4:7710' "$TEST_ROOT/calls" || exit 1
+    grep -Fx 'apply http://172.26.0.4:7710' "$TEST_ROOT/calls" || exit 1
+    grep -F 'http://172.26.0.4:7710/healthz' "$TEST_ROOT/calls" || exit 1
   ) || rc=$?
   expect_code 'test_ops_watch_todo_changes_address: second manifest, apply and health use new address' 0 "$rc" "$out"
 }
@@ -119,8 +119,9 @@ test_ops_watch_todo_rejects_stale_ok() {
 
 test_second_address_assertions_reject_omitted_apply() {
   local out rc=0
-  out=$(
+  out=$({
     PASS_COUNT=0 FAIL_COUNT=0
+    # shellcheck disable=SC2317 # Called indirectly by the second-address test.
     ops_watch_todo() {
       local addr=$1
       stage_manifest /unused "$OPS_DIR" prod "1|placeholder|peers: {todo: \"http://$addr:7710\"}" || return 1
@@ -131,7 +132,7 @@ test_second_address_assertions_reject_omitted_apply() {
     }
     test_ops_watch_todo_changes_address
     [[ "$FAIL_COUNT" -eq 1 ]] || exit 1
-  2>&1) || rc=$?
+  } 2>&1) || rc=$?
   expect_code 'TS1-2: second-address test rejects omitted apply with successful health' 0 "$rc" "$out"
 }
 
@@ -139,12 +140,12 @@ test_peer_requires_exact_status_and_change() {
   local fault out rc
   for fault in http202 after202 add-as-move move-as-add; do
     rc=0
-    out=$(
+    out=$({
       peer_fixture 172.26.0.3
       if [[ "$fault" == move-as-add ]]; then ops_watch_todo 172.26.0.3 || exit 1; fi
       FAULT=$fault
       if [[ "$fault" == move-as-add ]]; then ops_watch_todo stage1; else ops_watch_todo 172.26.0.3; fi
-    2>&1) || rc=$?
+    } 2>&1) || rc=$?
     expect_code "TS1-6: rejects $fault" 1 "$((rc != 0))" "$out"
   done
 }
@@ -154,7 +155,7 @@ test_digest_evidence() {
     expect_code 'TS1-4: digest evidence validator exists' 0 1 'validator missing'
     return
   fi
-  local valid bad out rc
+  local valid bad out rc pair
   valid="$REG/fredimachado/todo-api@sha256:$(printf '%064d' 0)"
   _todo_stage_image 'valid full digest' "$valid" "$valid"
   for bad in '' null "$REG/fredimachado/todo-api:v1" "$REG/fredimachado/todo-api@sha256:abc"; do

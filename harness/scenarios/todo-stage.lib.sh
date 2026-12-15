@@ -11,6 +11,19 @@ _todo_stage_json() {
   expect_code "$1" 0 0 ''
 }
 
+_todo_stage_image() {
+  pinned_digest "$2" "$REG/fredimachado/todo-api" >/dev/null || die "$1: invalid release digest"
+  pinned_digest "$3" "$REG/fredimachado/todo-api" >/dev/null || die "$1: invalid replica digest"
+  _todo_stage_equal "$1" "$2" "$3"
+}
+
+_todo_stage_volume_meta() {
+  local meta
+  meta=$(_ops_single_line "$1" "$2") || die "$1: invalid volume metadata"
+  [[ "$meta" =~ ^[^\|[:space:]]+\|[^\|[:space:]]+$ ]] || die "$1: expected one nonempty Name|CreatedAt"
+  printf '%s\n' "$meta"
+}
+
 todo_stage_stage() {
   TODO_DIR="$HOME/staged/todo"
   STAGE1_ADDR=$(server_ip stage1) || die 'todo stage: no stage1 address'
@@ -123,28 +136,38 @@ _todo_stage_telemetry_record() {
   ' <<<"$logs"
 }
 
+_todo_stage_peer_health() {
+  local addr=$1 phase=$2 response status body
+  response=$(server_ssh ops1 "curl -fsS --max-time 5 -w '\n%{http_code}' http://$addr:7710/healthz") || die "peer health request $phase failed"
+  status=$(tail -n 1 <<<"$response")
+  body=$(sed '$d' <<<"$response")
+  _todo_stage_equal "peer health $phase HTTP status" 200 "$status"
+  _todo_stage_json "new peer answers $phase" '.ok == true' "$body"
+}
+
 ops_watch_todo() {
-  local addr=$1 entry canonical resolved expected cfg applied clean health
+  local addr=$1 entry canonical resolved expected cfg applied clean marker
+  marker='peers: + todo'
+  [[ -z "${_TODO_STAGE_OPS_PEER_URL:-}" ]] || marker='peers: ~ todo'
   entry=$(jq -er '.projects.todo.environments.stage.url' "$KEDGR_CONFIG") || die 'missing todo CLI URL'
   canonical=$(jq -ern --arg url "$entry" '$url | capture("^http://(?<host>[^:/]+):7710/?$").host') || die 'todo CLI URL must use port 7710'
   [[ "$addr" =~ ^[A-Za-z0-9.-]+$ ]] || die 'invalid fixture host'
   resolved=$(server_ssh ops1 "getent ahostsv4 '$addr'" | awk '{print $1}' | LC_ALL=C sort -u) || die 'fixture host resolution failed'
   expected=$(server_ssh ops1 "getent ahostsv4 '$canonical'" | awk '{print $1}' | LC_ALL=C sort -u) || die 'CLI host resolution failed'
   [[ -n "$resolved" && "$resolved" == "$expected" ]] || die 'fixture host differs from canonical CLI address'
-  health=$(server_ssh ops1 "curl -fsS --max-time 5 http://$addr:7710/healthz") || die 'new peer health request failed'
-  _todo_stage_json 'new peer answers before apply' '.ok == true' "$health"
+  _todo_stage_peer_health "$addr" 'before apply'
   stage_manifest /src/ops/.kedgr "$OPS_DIR" prod "${OPS_RULES[@]}" \
     "1|# peers: {todo: \"http://10.0.0.7:7710\"}|peers: {todo: \"http://$addr:7710\"}" || die 'peer staging failed'
   cfg=$(k_local "$OPS_DIR" prod config show --json) || die 'peer config show failed'
   _todo_stage_json 'exact staged peer URL' ".peers == {todo:\"http://$addr:7710\"}" "$cfg"
   applied=$(k_man ops prod "$OPS_DIR" apply --json) || die 'peer apply failed'
-  _todo_stage_json 'peer apply reports change' \
-    '(.changes | index("peers: + todo") != null or index("peers: ~ todo") != null)' "$applied"
+  _todo_stage_json "peer apply reports $marker" ".changes | index(\"$marker\") != null" "$applied"
   clean=$(k_man ops prod "$OPS_DIR" apply --dry-run --json) || die 'peer dry run failed'
   _todo_stage_json 'peer stored settings match new URL' '.changes == []' "$clean"
   printf 'peer apply: %s\npeer dry run: %s\n' "$applied" "$clean"
-  health=$(server_ssh ops1 "curl -fsS --max-time 5 http://$addr:7710/healthz") || die 'peer health after apply failed'
-  _todo_stage_json 'new peer answers after apply' '.ok == true' "$health"
+  _todo_stage_peer_health "$addr" 'after apply'
   wait_until 180 'ops peer:todo ok' _todo_stage_peer_ok
+  # Advance only after all evidence passes; the omitted-apply probe runs in a subshell.
+  _TODO_STAGE_OPS_PEER_URL="http://$addr:7710"
   expect_code "ops peer:todo healthy at http://$addr:7710" 0 0 ''
 }
