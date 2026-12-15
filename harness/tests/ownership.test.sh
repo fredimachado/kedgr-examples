@@ -1963,6 +1963,67 @@ EOF
   expect_eq "c1_diag_budget: volume still removed" "$before_vol" "$(complete_listing docker volume ls -q | sort)"
 }
 
+# Council-b round 2 F5: Lose the cid file and fail only the child's fallback
+# name+token listing. The child must NOT write cleanup-verified, so the parent
+# reconciles and removes the container, volume, and labeled runner image.
+test_c2r2_failed_child_fallback_listing_reconciled_by_parent() {
+  local shim="$TEST_DAEMON_DIR/tmp/shim-c2r2-f5"
+  local cidpath_file="$TEST_DAEMON_DIR/tmp/c2r2-f5.cidpath"
+  local failed_once="$TEST_DAEMON_DIR/tmp/c2r2-f5-failed-once"
+  mkdir -p "$shim"
+  rm -f "$cidpath_file" "$failed_once"
+
+  cat > "$shim/docker" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "run" ]]; then
+  for ((i=1; i<=\$#; i++)); do
+    if [[ "\${!i}" == "--cidfile" ]]; then
+      next=\$((i+1))
+      printf '%s\n' "\${!next}" > "$cidpath_file"
+    fi
+  done
+  exec "$REAL_DOCKER" "\$@"
+fi
+if [[ "\${1:-}" == "exec" ]]; then
+  for arg in "\$@"; do
+    if [[ "\$arg" == *"/inner.sh" && -s "$cidpath_file" ]]; then
+      rm -f -- "\$(cat "$cidpath_file")"
+    fi
+  done
+  exec "$REAL_DOCKER" "\$@"
+fi
+if [[ "\${1:-}" == "ps" && ! -f "$failed_once" ]]; then
+  for arg in "\$@"; do
+    if [[ "\$arg" == label=kedgr-examples.harness.token=* ]]; then
+      touch "$failed_once"
+      echo "injected transient child fallback listing failure" >&2
+      exit 1
+    fi
+  done
+fi
+exec "$REAL_DOCKER" "\$@"
+EOF
+  chmod +x "$shim/docker"
+
+  local before_ps before_vol before_imgs
+  before_ps="$(complete_listing docker ps -aq --no-trunc | sort)"
+  before_vol="$(complete_listing docker volume ls -q | sort)"
+  before_imgs="$(complete_listing docker images -aq --no-trunc | sort)"
+
+  local -a extra=()
+  [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
+  local out rc=0
+  out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" PATH="$shim:$PATH" \
+    bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || rc=$?
+
+  expect_code "c2r2_f5_fallback: child fallback failure injected" 1 "$([[ -f "$failed_once" ]] && echo 1 || echo 0)" "$out"
+  expect_code "c2r2_f5_fallback: exits non-zero" 1 "$((rc != 0 ? 1 : 0))" "$out"
+  expect_contains "c2r2_f5_fallback: reports child fallback listing failure" "$out" "failed to list containers for"
+  expect_eq "c2r2_f5_fallback: container removed by parent" "$before_ps" "$(complete_listing docker ps -aq --no-trunc | sort)"
+  expect_eq "c2r2_f5_fallback: volume removed by parent" "$before_vol" "$(complete_listing docker volume ls -q | sort)"
+  expect_eq "c2r2_f5_fallback: labeled runner image removed" "$before_imgs" "$(complete_listing docker images -aq --no-trunc | sort)"
+}
+
 # Council-r1 Item 2 (council-b F3): A build/import that commits the labeled
 # image and then exits non-zero still cleans up that image by label in run.sh
 # and runner_build_and_export.
@@ -2405,6 +2466,7 @@ test_c1_term_in_handoff_window_cleans_up
 test_c1_term_in_readiness_to_exec_window_cleans_up
 test_c1_sigkilled_child_mid_cleanup_reconciled_by_parent
 test_c1_diagnostic_budget_bounds_cumulative_log_copies
+test_c2r2_failed_child_fallback_listing_reconciled_by_parent
 test_c2_failed_build_after_image_creation_cleans_up_by_label
 test_c2_image_cleanup_guards_foreign_mismatch_and_unlabeled_images
 test_f6_scenario_exiting_137_runs_next_scenario
