@@ -16,6 +16,7 @@ export HOOK_TOKEN=local-example-token-change-me
 In another terminal:
 
 ```sh
+export HOOK_TOKEN=local-example-token-change-me
 curl -i http://localhost:8090/hook \
   -H "Authorization: Bearer $HOOK_TOKEN" \
   -H 'Content-Type: application/json' \

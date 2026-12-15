@@ -30,7 +30,7 @@ func request(h http.Handler, method, path, body, auth string) *httptest.Response
 }
 
 func TestHookRejectsAMissingOrWrongToken(t *testing.T) {
-	for _, auth := range []string{"", "Bearer wrong", "Bearer " + token + "x"} {
+	for _, auth := range []string{"", "Bearer wrong", "Bearer " + token + "x", "Bearer " + strings.Repeat("x", len(token))} {
 		b, h, logs := setup()
 		w := request(h, "POST", "/hook", `{}`, auth)
 		if w.Code != 401 || len(b.List()) != 0 || logs.Len() != 0 {

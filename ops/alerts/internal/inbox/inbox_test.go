@@ -13,7 +13,7 @@ func TestInboxKeepsOnlyTheNewestHundred(t *testing.T) {
 		b.Add(Alert{Name: fmt.Sprint(i)})
 	}
 	got := b.List()
-	if len(got) != Capacity || got[0].Name != "104" || got[99].Name != "5" {
+	if len(got) != 100 || got[0].Name != "104" || got[99].Name != "5" {
 		t.Fatalf("unexpected retained alerts: %v", got)
 	}
 }
