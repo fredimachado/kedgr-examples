@@ -26,6 +26,15 @@ TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/kx-images-test.XXXXXX")"
 SCENARIOS_TMP=""
 TEST_BUNDLE=""
 
+to_file_url() {
+  local p="$1"
+  if command -v cygpath >/dev/null 2>&1; then
+    printf 'file:///%s\n' "$(cygpath -m "$p")"
+  else
+    printf 'file://%s\n' "$p"
+  fi
+}
+
 test_cleanup() {
   local st=$?
   test_daemon_stop || true
@@ -435,17 +444,7 @@ test_bundle_save_chown_on_failure() {
 set -euo pipefail
 export HARNESS_BUNDLE_ROOT=/bundle
 
-# 1. Verify _bundle_chown_out preserves the save folder's own owner and chowns
-# only entries inside it to the save folder's uid:gid.
-other_dir="/harness/home/other-owner"
-mkdir -p "$other_dir"
-chown 1234:1234 "$other_dir"
-printf 'root-child\n' > "$other_dir/child.txt"
-_bundle_chown_out "$other_dir"
-expect_eq "bundle_save_fail_chown: save dir own owner unchanged" "1234:1234" "$(stat -c '%u:%g' "$other_dir")"
-expect_eq "bundle_save_fail_chown: child chowned to save dir owner" "1234:1234" "$(stat -c '%u:%g' "$other_dir/child.txt")"
-
-# 2. Verify a failing bundle_save on /save chowns created entries on failure.
+# Verify a failing bundle_save on /save chowns created entries on failure.
 out="/save"
 rc=0
 (
@@ -622,7 +621,211 @@ EOF
   expect_code "tar_that_differs_from_the_index_is_refused: scenario exits 0" 0 "$rc" "$out"
 }
 
+_setup_fake_bundle_save_case() {
+  local case_dir="$1" chown_mode="$2" fail_on_save="${3:-0}" stat_fail="${4:-0}"
+  rm -rf -- "$case_dir"
+  mkdir -p "$case_dir/out/runner" "$case_dir/shims" "$case_dir/scens" "$case_dir/home"
+
+  # Host-created runner/ files present before bundle_save runs.
+  printf 'fake-rootfs\n' > "$case_dir/out/runner/rootfs.tar"
+  printf '0000  rootfs.tar\n' > "$case_dir/out/runner/rootfs.sha256"
+
+  # Fake kedgr binary + versions file served via file:// URL.
+  printf '#!/bin/sh\necho fake-kedgr\n' > "$case_dir/fake-kedgr-bin"
+  local ksha
+  ksha="$(sha256sum "$case_dir/fake-kedgr-bin" | awk '{print $1}')"
+  printf 'v3.0.0 kedgr-linux-amd64 %s\n' "$ksha" > "$case_dir/kedgr-versions.txt"
+
+  # Minimal scenario with one pinned pull (fixture.images contributes 1.tar and 2.tar).
+  cat > "$case_dir/scens/fake-save.sh" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+  cat > "$case_dir/scens/fake-save.images" <<'EOF'
+pull alpine/socat:latest@sha256:2443f596b9f49110a2c7de7d55cf64f5398caa1943b9552ff11469afab3137ed alpine/socat:latest
+EOF
+
+  # Fake docker shim (no daemon needed).
+  cat > "$case_dir/shims/docker" <<EOF
+#!/usr/bin/env bash
+case "\${1:-}" in
+  pull|tag|build) exit 0 ;;
+  save)
+    # docker save -o <out> <ref>
+    if [[ "$fail_on_save" == "1" && "\${4:-}" == "alpine/socat:latest" ]]; then
+      echo "simulated docker save failure" >&2
+      exit 42
+    fi
+    printf 'fake-tar:%s\n' "\${4:-}" > "\$3"
+    exit 0
+    ;;
+esac
+exit 99
+EOF
+  chmod +x "$case_dir/shims/docker"
+
+  # Fake stat shim so owner lookup is deterministic on both Linux and Windows Git Bash.
+  cat > "$case_dir/shims/stat" <<EOF
+#!/usr/bin/env bash
+if [[ "$stat_fail" == "1" ]]; then
+  echo "stat: simulated failure" >&2
+  exit 1
+fi
+printf '1234:5678\n'
+EOF
+  chmod +x "$case_dir/shims/stat"
+
+  # Fake chown shim (records every call or refuses with exit 1).
+  : > "$case_dir/chown.log"
+  if [[ "$chown_mode" == "fail" ]]; then
+    cat > "$case_dir/shims/chown" <<'EOF'
+#!/usr/bin/env bash
+echo "chown: Operation not permitted" >&2
+exit 1
+EOF
+  else
+    cat > "$case_dir/shims/chown" <<EOF
+#!/usr/bin/env bash
+for a in "\$@"; do
+  printf '%s\n' "\$a" >> "$case_dir/chown.log"
+done
+printf '%s\n' "---" >> "$case_dir/chown.log"
+exit 0
+EOF
+  fi
+  chmod +x "$case_dir/shims/chown"
+}
+
+test_bundle_save_chowns_only_written_paths() {
+  local cdir="$TEST_ROOT/bsave-exact"
+  _setup_fake_bundle_save_case "$cdir" record 0 0
+
+  local out rc=0
+  out="$(
+    PATH="$cdir/shims:$PATH" \
+    HARNESS_HOME="$cdir/home" \
+    HARNESS_BUNDLE_ROOT="$cdir/no-bundle" \
+    HARNESS_SCENARIOS_DIR="$cdir/scens" \
+    KEDGR_VERSIONS_FILE="$cdir/kedgr-versions.txt" \
+    HARNESS_KEDGR_URL="$(to_file_url "$cdir/fake-kedgr-bin")" \
+    bash -euo pipefail -c '
+      source "$1/lib.sh"
+      source "$1/images.sh"
+      source "$1/kedgr.sh"
+      bundle_save "$2" fake-save
+    ' -- "$HARNESS_DIR" "$cdir/out" 2>&1
+  )" || rc=$?
+  expect_code "bsave_written_paths: bundle_save exits 0" 0 "$rc" "$out"
+
+  local got_args want_args
+  got_args="$(cat "$cdir/chown.log")"
+  want_args="$(printf '%s\n' \
+    "-h" \
+    "--" \
+    "1234:5678" \
+    "$cdir/out/kedgr" \
+    "$cdir/out/kedgr/kedgr-linux-amd64" \
+    "$cdir/out/1.tar" \
+    "$cdir/out/2.tar" \
+    "$cdir/out/3.tar" \
+    "$cdir/out/index.tsv" \
+    "---")"
+  expect_eq "bsave_written_paths: chown receives exact written paths only" "$want_args" "$got_args"
+  expect_not_contains "bsave_written_paths: runner/ never passed to chown" "$got_args" "$cdir/out/runner"
+  local saw_out=0 line
+  while IFS= read -r line; do
+    [[ "$line" == "$cdir/out" ]] && saw_out=1
+  done <<< "$got_args"
+  expect_code "bsave_written_paths: save folder itself never passed to chown" 0 "$saw_out" "$got_args"
+}
+
+test_bundle_save_chown_failure_is_best_effort() {
+  # Refusing chown shim: save still exits 0 and warns on stderr naming the save folder.
+  local cdir="$TEST_ROOT/bsave-chown-fail"
+  _setup_fake_bundle_save_case "$cdir" fail 0 0
+
+  local out rc=0
+  out="$(
+    PATH="$cdir/shims:$PATH" \
+    HARNESS_HOME="$cdir/home" \
+    HARNESS_BUNDLE_ROOT="$cdir/no-bundle" \
+    HARNESS_SCENARIOS_DIR="$cdir/scens" \
+    KEDGR_VERSIONS_FILE="$cdir/kedgr-versions.txt" \
+    HARNESS_KEDGR_URL="$(to_file_url "$cdir/fake-kedgr-bin")" \
+    bash -euo pipefail -c '
+      source "$1/lib.sh"
+      source "$1/images.sh"
+      source "$1/kedgr.sh"
+      bundle_save "$2" fake-save
+    ' -- "$HARNESS_DIR" "$cdir/out" 2>&1
+  )" || rc=$?
+  expect_code "bsave_chown_fail: save still exits 0 when chown fails" 0 "$rc" "$out"
+  expect_contains "bsave_chown_fail: stderr warns naming save folder" "$out" "$cdir/out"
+
+  # Failing stat shim: save still exits 0 and warns on stderr naming the save folder.
+  local sdir="$TEST_ROOT/bsave-stat-fail"
+  _setup_fake_bundle_save_case "$sdir" record 0 1
+
+  local sout src=0
+  sout="$(
+    PATH="$sdir/shims:$PATH" \
+    HARNESS_HOME="$sdir/home" \
+    HARNESS_BUNDLE_ROOT="$sdir/no-bundle" \
+    HARNESS_SCENARIOS_DIR="$sdir/scens" \
+    KEDGR_VERSIONS_FILE="$sdir/kedgr-versions.txt" \
+    HARNESS_KEDGR_URL="$(to_file_url "$sdir/fake-kedgr-bin")" \
+    bash -euo pipefail -c '
+      source "$1/lib.sh"
+      source "$1/images.sh"
+      source "$1/kedgr.sh"
+      bundle_save "$2" fake-save
+    ' -- "$HARNESS_DIR" "$sdir/out" 2>&1
+  )" || src=$?
+  expect_code "bsave_stat_fail: save still exits 0 when stat fails" 0 "$src" "$sout"
+  expect_contains "bsave_stat_fail: stderr warns naming save folder" "$sout" "$sdir/out"
+}
+
+test_bundle_save_failure_chowns_partial_writes_and_keeps_status() {
+  local cdir="$TEST_ROOT/bsave-partial-fail"
+  _setup_fake_bundle_save_case "$cdir" record 1 0
+
+  local out rc=0
+  out="$(
+    PATH="$cdir/shims:$PATH" \
+    HARNESS_HOME="$cdir/home" \
+    HARNESS_BUNDLE_ROOT="$cdir/no-bundle" \
+    HARNESS_SCENARIOS_DIR="$cdir/scens" \
+    KEDGR_VERSIONS_FILE="$cdir/kedgr-versions.txt" \
+    HARNESS_KEDGR_URL="$(to_file_url "$cdir/fake-kedgr-bin")" \
+    bash -euo pipefail -c '
+      source "$1/lib.sh"
+      source "$1/images.sh"
+      source "$1/kedgr.sh"
+      bundle_save "$2" fake-save
+    ' -- "$HARNESS_DIR" "$cdir/out" 2>&1
+  )" || rc=$?
+  expect_code "bsave_partial_fail: keeps save non-zero exit status (42)" 42 "$rc" "$out"
+
+  local got_args want_args
+  got_args="$(cat "$cdir/chown.log")"
+  want_args="$(printf '%s\n' \
+    "-h" \
+    "--" \
+    "1234:5678" \
+    "$cdir/out/kedgr" \
+    "$cdir/out/kedgr/kedgr-linux-amd64" \
+    "$cdir/out/.index.tsv.tmp" \
+    "$cdir/out/1.tar" \
+    "$cdir/out/2.tar" \
+    "---")"
+  expect_eq "bsave_partial_fail: chowns only paths written before failure" "$want_args" "$got_args"
+  expect_not_contains "bsave_partial_fail: runner/ never passed to chown" "$got_args" "$cdir/out/runner"
+}
+
 test_save_flag_validation
+test_bundle_save_chowns_only_written_paths
+test_bundle_save_chown_failure_is_best_effort
+test_bundle_save_failure_chowns_partial_writes_and_keeps_status
 
 if ! test_daemon_supported; then
   echo "SKIP: images.test.sh Docker tests require Linux disposable daemon (skipped on Docker Desktop)"
