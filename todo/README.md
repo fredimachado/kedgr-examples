@@ -377,14 +377,29 @@ secrets; curl reads its credentials from stdin too.
    ```bash
    ssh -L 8080:127.0.0.1:8080 ops@10.0.0.7
    # On stage1:
-   docker run -d --name todo-stage-peek --network todo-stage -p 127.0.0.1:8080:8080 \
+   sudo docker run -d --name todo-stage-peek --network todo-stage -p 127.0.0.1:8080:8080 \
      alpine/socat TCP-LISTEN:8080,fork,reuseaddr TCP:api-web:8080
-   # Open http://localhost:8080 on your machine and add a todo. When done, on stage1:
-   docker rm -f todo-stage-peek
    ```
 
-   Keep the created row's numeric ID. Back on your machine in `todo`, take
-   the backup after creating the row:
+   Leave the SSH session open. In another terminal on your machine, in
+   `todo`, create a row through the peek and capture its numeric ID from
+   the POST response:
+
+   ```bash
+   TODO_ROW=$(curl -fsS -X POST -H 'Content-Type: application/json' \
+     --data-binary '{"title":"stage backup check"}' http://127.0.0.1:8080/api/todos) || exit 1
+   TODO_ID=$(jq -er '.id | select(type == "number")' <<<"$TODO_ROW") || exit 1
+   printf 'Saved todo numeric ID: %s\n' "$TODO_ID"
+   ```
+
+   In the SSH session on stage1, remove the temporary forward:
+
+   ```bash
+   sudo docker rm -f todo-stage-peek
+   ```
+
+   Back in the same terminal on your machine where you captured `TODO_ID`,
+   take the backup and restore the row:
 
    ```bash
    MAIN_DB_RUN=$(kedgr backup run main-db --project todo -e stage --json)
@@ -393,7 +408,6 @@ secrets; curl reads its credentials from stdin too.
    kedgr exec postgres --service postgres --project todo -e stage -- createdb -U todo todo_check
    kedgr restore "$MAIN_DB_KEY" --exec postgres --service postgres --project todo -e stage -- \
      pg_restore -U todo -d todo_check --no-owner --exit-on-error
-   read -r -p 'Saved todo numeric ID: ' TODO_ID
    [[ "$TODO_ID" =~ ^[0-9]+$ ]] && \
      kedgr exec postgres --service postgres --project todo -e stage -- \
        psql -U todo -d todo_check -Atc "select id,title from todos where id=$TODO_ID"
