@@ -16,6 +16,7 @@ newest=$(jq -cn --arg ref "$repo@$pin" '{id:2,digest:$ref,tag:"v1",operation_id:
 HISTORY_JSON=$(jq -cn --argjson newest "$newest" --arg old "$repo@$old_pin" \
   '[{state:"failed",operation_id:"failed"},$newest,{id:9,digest:$old,tag:"v1",operation_id:"older"}]')
 
+# shellcheck disable=SC2030 # Each invalid history fixture stays in its subshell.
 test_history_latest_release_takes_the_newest_row_with_an_id() {
   if [[ ! -f "$SCENARIO" ]]; then
     expect_code 'test_history_latest_release_takes_the_newest_row_with_an_id: helper exists' 0 1 'history_latest_release missing'
@@ -35,9 +36,22 @@ test_history_latest_release_takes_the_newest_row_with_an_id() {
     (HISTORY_JSON=$bad; history_latest_release api) > "$TEST_ROOT/history-error" 2>&1 || rc=$?
     expect_code 'empty or incomplete history is refused' 1 "$((rc != 0))" "$(cat "$TEST_ROOT/history-error")"
   done
+  # shellcheck disable=SC1090
+  source <(sed -n '/^sql_row_check() {/,/^}/p' "$SCENARIO")
+  sql_row_check '{"kind":"exec","state":"succeeded","exit_code":0,"output":"1|saved\n"}' '1|saved'
+  for bad in \
+    '{"kind":"exec","state":"succeeded","exit_code":0,"output":"accepted\n1|saved\n"}' \
+    '{"kind":"exec","state":"succeeded","exit_code":0,"output":"1|saved\n2|extra\n"}' \
+    '{"kind":"exec","state":"succeeded","exit_code":1,"output":"1|saved\n"}'; do
+    rc=0
+    (sql_row_check "$bad" '1|saved') > "$TEST_ROOT/sql-error" 2>&1 || rc=$?
+    expect_code 'SQL compares only successful exact command output' 1 "$((rc != 0))" "$(cat "$TEST_ROOT/sql-error")"
+  done
 }
 
 # Run the actual scenario with boundary doubles. Every destructive call is recorded.
+# shellcheck disable=SC2317,SC2034,SC2031
+# The sourced scenario uses these doubles; invalid-history subshells preserve the parent fixture.
 scenario_fixture() (
   export HOME="$TEST_ROOT/home"
   mkdir -p "$HOME" "$HOME/logs"
@@ -94,11 +108,11 @@ scenario_fixture() (
     case "$3" in
       history) printf '%s' "$HISTORY_JSON" ;;
       doctor)
-        if [[ $(jq -r '.projects.todo.environments.stage.url' "$KEDGR_CONFIG") == *172.26.0.5* && "$KEDGR_TODO_STAGE_TOKEN" == original ]]; then printf 'HTTP 401 unauthorized' >&2; return 1; fi
+        if [[ $(jq -r '.projects.todo.environments.stage.url' "$KEDGR_CONFIG") == *172.26.0.5* && "$KEDGR_TODO_STAGE_TOKEN" == original ]]; then printf 'agent returned HTTP 401: unauthorized' >&2; return 1; fi
         printf '{"key_id":"0123456789abcdef"}' ;;
       state-backup) printf '{"status":"succeeded","key":"todo/stage/berthy-state/snapshot.db"}' ;;
       checks) printf '[{"name":"peer:ops","state":"ok"},{"name":"peer:todo","state":"ok"}]' ;;
-      exec) printf '{"kind":"exec","state":"succeeded","exit_code":0,"output":"1|saved\n"}' ;;
+      exec) printf '%s' '{"kind":"exec","state":"succeeded","exit_code":0,"output":"1|saved\n"}' ;;
     esac
   }
   k_man() { if [[ "$4" == secret ]]; then printf '{"secrets":[{"name":"saved"}]}'; fi; }
@@ -108,6 +122,7 @@ scenario_fixture() (
   s3_get() { printf '{}'; }
   sidecar_check() { printf 0123456789abcdef; }
   scp() { :; }
+  grep() { if [[ "$*" == */logs* ]]; then return 1; else command grep "$@"; fi; }
   d() { if [[ "$1" == inspect ]]; then printf false; fi; }
   peek_start() { printf peek; }
   peek_stop() { :; }
@@ -145,6 +160,10 @@ test_recovery_requires_a_new_peer_before_cleanup() {
     expect_code "caller refuses bad history pin $bad" 1 "$((rc != 0))" "$(cat "$TEST_ROOT/scenario-output")"
     expect_eq 'bad history fails before registry access or target pull' '' "$(sed -n '/^registry /p; /^pull /p' "$CALLS")"
   done
+  : > "$CALLS"; rc=0
+  REJECT_PEER='' scenario_fixture > "$TEST_ROOT/scenario-output" 2>&1 || rc=$?
+  expect_code 'healthy replacement reaches final disposal' 0 "$rc" "$(cat "$TEST_ROOT/scenario-output")"
+  expect_eq 'healthy replacement disposes only stage2' 'destroy stage2' "$(sed -n '/^destroy /p' "$CALLS")"
 }
 
 test_history_latest_release_takes_the_newest_row_with_an_id
