@@ -176,7 +176,15 @@ server_start() {
 
 server_forward() {
   local name="$1" port="$2"
-  ssh -fNT -o BatchMode=yes -o ExitOnForwardFailure=yes -R "${port}:127.0.0.1:${port}" "$name" </dev/null >/dev/null 2>&1
+  local err_file err_text
+  err_file="$(mktemp "${TMPDIR:-/tmp}/kx-fwd-err.XXXXXX")"
+  if ! ssh -fNT -o BatchMode=yes -o ExitOnForwardFailure=yes -R "${port}:127.0.0.1:${port}" "$name" \
+    </dev/null >/dev/null 2>"$err_file"; then
+    err_text="$(cat -- "$err_file" 2>/dev/null || true)"
+    rm -f -- "$err_file"
+    die "server_forward: reverse forward of $port to $name failed: $err_text"
+  fi
+  rm -f -- "$err_file"
 }
 
 peek_start() {

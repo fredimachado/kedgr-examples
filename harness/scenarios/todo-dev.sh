@@ -30,11 +30,7 @@ expect_code "setup: .key_copy recorded and exists" 1 "$([[ -n "$key_copy" && -f 
 
 printf '%s\n' not-a-real-token | secret_put todo dev "$DIR" GHCR_TOKEN --registry ghcr.io
 k_man todo dev "$DIR" secret generate
-secret_list=$(k_man todo dev "$DIR" secret list --json) || die "secret list failed"
-jq -e '
-  (.missing | length == 0) and
-  ([.secrets[] | select(.name=="GHCR_TOKEN")] | length==1 and .[0].registry=="ghcr.io")' \
-  <<<"$secret_list" >/dev/null || die "F25 secret binding check failed: $secret_list"
+secret_binding_check todo dev "$DIR" GHCR_TOKEN ghcr.io
 expect_code "secret list: no missing secrets and GHCR_TOKEN bound to ghcr.io" 0 0 ""
 
 redis_dep=$(deploy_compose todo dev "$DIR" redis) || die "deploy redis failed"

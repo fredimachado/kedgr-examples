@@ -135,6 +135,28 @@ secret_put() {
     -e "$env" --project "$project" --manifest-dir "$dir" "$@"
 }
 
+# secret_binding_check PROJECT ENV DIR NAME REGISTRY
+# Verifies F25: `k_man ... secret list --json` reports no missing secrets and
+# exactly one secret named NAME bound to REGISTRY.
+secret_binding_check() {
+  local project="${1:?usage: secret_binding_check PROJECT ENV DIR NAME REGISTRY}"
+  local env="${2:?usage: secret_binding_check PROJECT ENV DIR NAME REGISTRY}"
+  local dir="${3:?usage: secret_binding_check PROJECT ENV DIR NAME REGISTRY}"
+  local name="${4:?usage: secret_binding_check PROJECT ENV DIR NAME REGISTRY}"
+  local registry="${5:?usage: secret_binding_check PROJECT ENV DIR NAME REGISTRY}"
+
+  local secret_list
+  secret_list="$(k_man "$project" "$env" "$dir" secret list --json)" \
+    || die "secret_binding_check: secret list failed for $project/$env"
+
+  if ! jq -e --arg name "$name" --arg reg "$registry" '
+    ((.missing // []) | length == 0) and
+    ([(.secrets // [])[] | select(.name == $name)] | length == 1 and .[0].registry == $reg)
+  ' <<<"$secret_list" >/dev/null 2>&1; then
+    die "secret_binding_check: expected no missing secrets and $name bound to $registry; got: $secret_list"
+  fi
+}
+
 # setup_token_export JSON_FILE PROJECT ENV
 setup_token_export() {
   local json_file="${1:?usage: setup_token_export JSON_FILE PROJECT ENV}"
@@ -300,7 +322,7 @@ deploy_compose() {
     sec="${sec%$'\r'}"
     [[ -n "$sec" ]] || continue
     compose_env+=("${sec}=harness-secret-placeholder")
-  done < <(jq -r --arg a "$app" '(.apps[$a].env.secret // [])[]' <<<"$cfg")
+  done < <(jq -r --arg a "$app" '(.apps[$a].env.secret // [])[] | if type == "object" then keys[0] else . end' <<<"$cfg")
 
   local err_file images_out err_text rc=0
   err_file="$(mktemp "${TMPDIR:-/tmp}/kx-compose-err.XXXXXX")"
