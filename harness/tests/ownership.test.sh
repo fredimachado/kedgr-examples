@@ -1262,7 +1262,7 @@ EOF
   vol_all="$(complete_listing docker volume ls -q)"
   while IFS= read -r v; do
     [[ -z "$v" ]] && continue
-    printf '%s\n' "$vol_all" | grep -Fxq "$v" && leftover="$leftover $v"
+    grep -Fxq -- "$v" <<< "$vol_all" && leftover="$leftover $v"
   done < "$vols_copy"
   expect_eq "failure_after_create: recorded volumes removed" "" "$leftover"
 }
@@ -1325,7 +1325,7 @@ EOF
   vol_all="$(complete_listing docker volume ls -q)"
   while IFS= read -r v; do
     [[ -z "$v" ]] && continue
-    printf '%s\n' "$vol_all" | grep -Fxq "$v" && leftover="$leftover $v"
+    grep -Fxq -- "$v" <<< "$vol_all" && leftover="$leftover $v"
   done < "$vols_copy"
   expect_eq "failed_cleanup_listing: recorded volumes gone" "" "$leftover"
 }
@@ -2024,6 +2024,55 @@ EOF
   expect_eq "c2r2_f5_fallback: labeled runner image removed" "$before_imgs" "$(complete_listing docker images -aq --no-trunc | sort)"
 }
 
+# F17 (review round 4): Membership checks against captured listings use
+# here-strings (grep -Fxq -- "$id" <<< "$listing") so a large listing (12,000
+# IDs with the owned ID first) never fails with SIGPIPE under pipefail.
+test_f17_large_listing_finds_owned_container_without_sigpipe() {
+  local tiny_dir="$TEST_DAEMON_DIR/tmp/f17-tiny"
+  mkdir -p "$tiny_dir"
+  echo "f17" > "$tiny_dir/f.txt"
+  tar -C "$tiny_dir" -cf "$tiny_dir/tiny.tar" f.txt
+
+  local tiny_img owned_cid
+  tiny_img="$(docker import "$tiny_dir/tiny.tar")"
+  owned_cid="$(docker create --name kx-f17big01 --label "kedgr-examples.harness.token=aaaa1111bbbb2222cccc3333dddd4444" "$tiny_img" /bin/true)"
+
+  local rdir="$TEST_DAEMON_DIR/tmp/f17-rdir"
+  mkdir -p "$rdir/logs"
+  printf '%s\n' "$owned_cid" > "$rdir/cid"
+
+  local pad_file="$TEST_DAEMON_DIR/tmp/f17-pad-12000.txt"
+  awk 'BEGIN { for (i=1; i<=12000; i++) printf "%064x\n", i }' > "$pad_file"
+
+  local shim="$TEST_DAEMON_DIR/tmp/shim-f17"
+  mkdir -p "$shim"
+  cat > "$shim/docker" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "ps" && "\${2:-}" == "-aq" && "\${3:-}" == "--no-trunc" && \$# -eq 3 ]]; then
+  "$REAL_DOCKER" "\$@"
+  cat "$pad_file"
+  exit 0
+fi
+exec "$REAL_DOCKER" "\$@"
+EOF
+  chmod +x "$shim/docker"
+
+  local out rc=0
+  out="$(
+    PATH="$shim:$PATH" bash -euo pipefail -c '
+      source "$1/lib.sh"
+      source "$1/outer.sh"
+      run_cleanup_run "kx-f17big01" "aaaa1111bbbb2222cccc3333dddd4444" "$2" 0 0 1
+    ' -- "$HARNESS_DIR" "$rdir" 2>&1
+  )" || rc=$?
+
+  expect_code "f17_large_listing: cleanup exits 0" 0 "$rc" "$out"
+  expect_eq "f17_large_listing: owned container found and removed" "" "$(complete_listing docker ps -aq --no-trunc --filter "id=$owned_cid")"
+
+  docker rm --force --volumes "$owned_cid" >/dev/null 2>&1 || true
+  docker rmi --no-prune "$tiny_img" >/dev/null 2>&1 || true
+}
+
 # Council-r1 Item 2 (council-b F3): A build/import that commits the labeled
 # image and then exits non-zero still cleans up that image by label in run.sh
 # and runner_build_and_export.
@@ -2174,7 +2223,7 @@ EOF
   vol_all="$(complete_listing docker volume ls -q)"
   while IFS= read -r v; do
     [[ -z "$v" ]] && continue
-    printf '%s\n' "$vol_all" | grep -Fxq "$v" && leftover="$leftover $v"
+    grep -Fxq -- "$v" <<< "$vol_all" && leftover="$leftover $v"
   done <<< "$vols"
 
   expect_code "term_to_run_sh: exits 143" 143 "$rc" "rc=$rc"
@@ -2228,7 +2277,7 @@ EOF
   vol_all="$(complete_listing docker volume ls -q)"
   while IFS= read -r v; do
     [[ -z "$v" ]] && continue
-    printf '%s\n' "$vol_all" | grep -Fxq "$v" && leftover="$leftover $v"
+    grep -Fxq -- "$v" <<< "$vol_all" && leftover="$leftover $v"
   done <<< "$vols"
 
   expect_code "int_stops_loop: exits 130" 130 "$rc" "rc=$rc"
@@ -2467,6 +2516,7 @@ test_c1_term_in_readiness_to_exec_window_cleans_up
 test_c1_sigkilled_child_mid_cleanup_reconciled_by_parent
 test_c1_diagnostic_budget_bounds_cumulative_log_copies
 test_c2r2_failed_child_fallback_listing_reconciled_by_parent
+test_f17_large_listing_finds_owned_container_without_sigpipe
 test_c2_failed_build_after_image_creation_cleans_up_by_label
 test_c2_image_cleanup_guards_foreign_mismatch_and_unlabeled_images
 test_f6_scenario_exiting_137_runs_next_scenario

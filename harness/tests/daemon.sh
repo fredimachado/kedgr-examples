@@ -76,7 +76,7 @@ test_daemon_stop() {
       timeout -k 2 "$HARNESS_PROBE_TIMEOUT" docker ps -aq --no-trunc)"; then
       echo "test_daemon_stop: failed to verify container removal for $cid" >&2
       rc=1
-    elif printf '%s\n' "$ps_all" | grep -Fxq "$cid"; then
+    elif grep -Fxq -- "$cid" <<< "$ps_all"; then
       echo "test_daemon_stop: container still exists: $cid" >&2
       rc=1
     fi
@@ -91,7 +91,7 @@ test_daemon_stop() {
         local v
         while IFS= read -r v; do
           [[ -z "$v" ]] && continue
-          if printf '%s\n' "$vol_all" | grep -Fxq "$v"; then
+          if grep -Fxq -- "$v" <<< "$vol_all"; then
             echo "test_daemon_stop: volume still exists: $v" >&2
             rc=1
           fi

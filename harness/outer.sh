@@ -466,7 +466,7 @@ run_cleanup_run() {
   if [[ -n "$cid" ]]; then
     local ps_pre=""
     if ps_pre="$(complete_listing _d_timeout "$HARNESS_PROBE_TIMEOUT" ps -aq --no-trunc)"; then
-      if printf '%s\n' "$ps_pre" | grep -Fxq "$cid"; then
+      if grep -Fxq -- "$cid" <<< "$ps_pre"; then
         cid_exists=1
       fi
     else
@@ -509,7 +509,7 @@ run_cleanup_run() {
     if ! ps_all="$(complete_listing _d_timeout "$HARNESS_PROBE_TIMEOUT" ps -aq --no-trunc)"; then
       echo "cleanup: failed to verify container removal for $cid" >&2
       cleanup_err=1
-    elif printf '%s\n' "$ps_all" | grep -Fxq "$cid"; then
+    elif grep -Fxq -- "$cid" <<< "$ps_all"; then
       echo "cleanup: container still listed after removal: $cid" >&2
       cleanup_err=1
     fi
@@ -523,7 +523,7 @@ run_cleanup_run() {
         local v
         while IFS= read -r v; do
           [[ -z "$v" ]] && continue
-          if printf '%s\n' "$vol_all" | grep -Fxq "$v"; then
+          if grep -Fxq -- "$v" <<< "$vol_all"; then
             echo "cleanup: volume still exists after removal: $v" >&2
             cleanup_err=1
           fi
