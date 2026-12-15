@@ -24,6 +24,7 @@ source "$TESTS_DIR/daemon.sh"
 CALLER_HOST="${DOCKER_HOST:-}"
 TEST_ROOT=""
 SCENARIOS_TMP=""
+TEST_BUNDLE=""
 
 test_cleanup() {
   local st=$?
@@ -37,13 +38,13 @@ trap test_cleanup EXIT
 
 test_peek_start_returns_only_after_health_answers() {
   mkdir -p "$SCENARIOS_TMP"
+  cat > "$SCENARIOS_TMP/peek-health.images" <<'EOF'
+pull alpine/socat:latest@sha256:2443f596b9f49110a2c7de7d55cf64f5398caa1943b9552ff11469afab3137ed alpine/socat:latest
+EOF
   cat > "$SCENARIOS_TMP/peek-health.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-registry_start
-d pull -q alpine/socat:latest >/dev/null
-d tag alpine/socat:latest "$REG/alpine/socat:latest"
-d push -q "$REG/alpine/socat:latest" >/dev/null
+images_ready peek-health
 
 servers_up p1
 server_root p1 docker network create peek-net >/dev/null
@@ -62,21 +63,23 @@ server_destroy p1
 finish
 EOF
 
+  local -a img_args=()
+  [[ -n "${TEST_BUNDLE:-}" ]] && img_args=(--images "$TEST_BUNDLE")
   local out rc=0
   out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" \
-    bash "$HARNESS_DIR/run.sh" peek-health 2>&1)" || rc=$?
+    bash "$HARNESS_DIR/run.sh" "${img_args[@]}" peek-health 2>&1)" || rc=$?
   expect_code "peek_start_returns_only_after_health_answers: scenario exits 0" 0 "$rc" "$out"
 }
 
 test_peek_start_dies_when_the_forward_exits() {
   mkdir -p "$SCENARIOS_TMP"
+  cat > "$SCENARIOS_TMP/peek-bad-opt.images" <<'EOF'
+pull alpine/socat:latest@sha256:2443f596b9f49110a2c7de7d55cf64f5398caa1943b9552ff11469afab3137ed alpine/socat:latest
+EOF
   cat > "$SCENARIOS_TMP/peek-bad-opt.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-registry_start
-d pull -q alpine/socat:latest >/dev/null
-d tag alpine/socat:latest "$REG/alpine/socat:latest"
-d push -q "$REG/alpine/socat:latest" >/dev/null
+images_ready peek-bad-opt
 
 servers_up p1
 server_root p1 docker network create peek-net >/dev/null
@@ -90,9 +93,11 @@ server_destroy p1
 finish
 EOF
 
+  local -a img_args=()
+  [[ -n "${TEST_BUNDLE:-}" ]] && img_args=(--images "$TEST_BUNDLE")
   local out rc=0
   out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" \
-    bash "$HARNESS_DIR/run.sh" peek-bad-opt 2>&1)" || rc=$?
+    bash "$HARNESS_DIR/run.sh" "${img_args[@]}" peek-bad-opt 2>&1)" || rc=$?
   expect_code "peek_start_dies_when_the_forward_exits: scenario exits 0" 0 "$rc" "$out"
 }
 
@@ -107,6 +112,10 @@ TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/kx-peek-test.XXXXXX")"
 test_env_init "$TEST_ROOT/test-client"
 test_daemon_start >/dev/null
 SCENARIOS_TMP="$TEST_DAEMON_DIR/tmp/scenarios"
+if [[ -n "${HARNESS_TEST_BUNDLE:-}" && -d "$HARNESS_TEST_BUNDLE" ]]; then
+  TEST_BUNDLE="$TEST_DAEMON_DIR/tmp/peek-bundle"
+  cp -R -- "$HARNESS_TEST_BUNDLE" "$TEST_BUNDLE"
+fi
 export DOCKER_HOST="$TEST_DAEMON_HOST"
 
 test_peek_start_returns_only_after_health_answers

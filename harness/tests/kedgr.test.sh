@@ -78,36 +78,43 @@ test_released_cli_targets_local_and_remote_commands() {
   if [[ -n "${HARNESS_TEST_KEDGR:-}" && -f "$HARNESS_TEST_KEDGR" ]]; then
     local want_sha got_sha
     want_sha="$(awk 'NF>=3 && $1 !~ /^#/ {print $3; exit}' "$HARNESS_DIR/kedgr-versions.txt")"
-    got_sha="$(sha256sum "$HARNESS_TEST_KEDGR" | awk '{print $1}')"
+    cp -- "$HARNESS_TEST_KEDGR" "$home_dir/kedgr"
+    got_sha="$(sha256sum "$home_dir/kedgr" | awk '{print $1}')"
     expect_eq "released_cli: HARNESS_TEST_KEDGR matches pinned sha256" "$want_sha" "$got_sha"
-    cli_bin="$HARNESS_TEST_KEDGR"
+    chmod +x "$home_dir/kedgr"
+    cli_bin="$home_dir/kedgr"
   else
-    HARNESS_HOME="$home_dir" kedgr_fetch
+    HOME="$home_dir" HARNESS_HOME="$home_dir" kedgr_fetch
     cli_bin="$KEDGR"
   fi
 
-  KEDGR="$cli_bin" KEDGR_CONFIG="$cfg" KEDGR_TOKEN_STORE=none \
+  HOME="$home_dir" KEDGR="$cli_bin" KEDGR_CONFIG="$cfg" KEDGR_TOKEN_STORE=none \
     stage_manifest "$REPO_ROOT/todo/.kedgr" "$staged" dev \
       "1|ssh: ubuntu@192.168.50.5|ssh: ops@127.0.0.1" \
       "1|address: 192.168.50.5|address: 127.0.0.1"
 
   local val_out val_rc=0
-  val_out="$(KEDGR="$cli_bin" KEDGR_CONFIG="$cfg" KEDGR_TOKEN_STORE=none k_local "$staged" dev config validate 2>&1)" || val_rc=$?
+  val_out="$(HOME="$home_dir" KEDGR="$cli_bin" KEDGR_CONFIG="$cfg" KEDGR_TOKEN_STORE=none \
+    k_local "$staged" dev config validate 2>&1)" || val_rc=$?
   expect_code "released_cli: k_local config validate exits 0" 0 "$val_rc" "$val_out"
 
   local show_out show_rc=0
-  show_out="$(KEDGR="$cli_bin" KEDGR_CONFIG="$cfg" KEDGR_TOKEN_STORE=none k_local "$staged" dev config show --json 2>&1)" || show_rc=$?
+  show_out="$(HOME="$home_dir" KEDGR="$cli_bin" KEDGR_CONFIG="$cfg" KEDGR_TOKEN_STORE=none \
+    k_local "$staged" dev config show --json 2>&1)" || show_rc=$?
   expect_code "released_cli: k_local config show --json exits 0" 0 "$show_rc" "$show_out"
   expect_eq "released_cli: config show reports project todo" "todo" "$(jq -r '.project' <<<"$show_out")"
 
   # Reproduce F24: k_env adds --project, which local commands reject with exit 2.
   local f24_val_rc=0 f24_show_rc=0
-  KEDGR="$cli_bin" KEDGR_CONFIG="$cfg" KEDGR_TOKEN_STORE=none k_env todo dev config validate --manifest-dir "$staged" >/dev/null 2>&1 || f24_val_rc=$?
-  KEDGR="$cli_bin" KEDGR_CONFIG="$cfg" KEDGR_TOKEN_STORE=none k_env todo dev config show --manifest-dir "$staged" --json >/dev/null 2>&1 || f24_show_rc=$?
+  HOME="$home_dir" KEDGR="$cli_bin" KEDGR_CONFIG="$cfg" KEDGR_TOKEN_STORE=none \
+    k_env todo dev config validate --manifest-dir "$staged" >/dev/null 2>&1 || f24_val_rc=$?
+  HOME="$home_dir" KEDGR="$cli_bin" KEDGR_CONFIG="$cfg" KEDGR_TOKEN_STORE=none \
+    k_env todo dev config show --manifest-dir "$staged" --json >/dev/null 2>&1 || f24_show_rc=$?
   expect_code "released_cli: F24 k_env config validate exits 2" 2 "$f24_val_rc" ""
   expect_code "released_cli: F24 k_env config show exits 2" 2 "$f24_show_rc" ""
 
-  # Exercise remote commands against an unreachable local endpoint: must not fail with usage exit 2.
+  # Exercise remote command rows against an unreachable local endpoint (H2-3, H2-8):
+  # run with private HOME and assert the exact connection failure naming the configured endpoint.
   cat > "$cfg" <<'EOF'
 {
   "projects": {
@@ -122,13 +129,37 @@ test_released_cli_targets_local_and_remote_commands() {
   }
 }
 EOF
-  local ps_rc=0 sl_rc=0
-  KEDGR="$cli_bin" KEDGR_CONFIG="$cfg" KEDGR_TOKEN_STORE=none KEDGR_TEST_FAKE_TOKEN="bty.fake" \
-    k_env todo dev ps --json >/dev/null 2>&1 || ps_rc=$?
-  KEDGR="$cli_bin" KEDGR_CONFIG="$cfg" KEDGR_TOKEN_STORE=none KEDGR_TEST_FAKE_TOKEN="bty.fake" \
-    k_man todo dev "$staged" secret list --json >/dev/null 2>&1 || sl_rc=$?
-  expect_code "released_cli: k_env ps fails with connection error (not usage 2)" 1 "$((ps_rc != 0 && ps_rc != 2 ? 1 : 0))" "rc=$ps_rc"
-  expect_code "released_cli: k_man secret list fails with connection error (not usage 2)" 1 "$((sl_rc != 0 && sl_rc != 2 ? 1 : 0))" "rc=$sl_rc"
+  local rc out
+  local -a env_cmds=(
+    "ps --json"
+    "checks --json"
+    "history api --json"
+    "server list --json"
+  )
+  local spec
+  local -a parts=()
+  for spec in "${env_cmds[@]}"; do
+    read -r -a parts <<< "$spec"
+    rc=0
+    out="$(HOME="$home_dir" KEDGR="$cli_bin" KEDGR_CONFIG="$cfg" KEDGR_TOKEN_STORE=none KEDGR_TEST_FAKE_TOKEN="bty.fake" \
+      k_env todo dev "${parts[@]}" 2>&1)" || rc=$?
+    expect_code "released_cli: k_env $spec exits non-zero (not usage 2)" 1 "$((rc != 0 && rc != 2 ? 1 : 0))" "rc=$rc out=$out"
+    expect_contains "released_cli: k_env $spec reached configured endpoint" "$out" "agent connection failed at 127.0.0.1:1: connection refused"
+  done
+
+  local -a man_cmds=(
+    "secret list --json"
+    "deploy api --version v1 --dry-run --json"
+    "warm"
+  )
+  for spec in "${man_cmds[@]}"; do
+    read -r -a parts <<< "$spec"
+    rc=0
+    out="$(HOME="$home_dir" KEDGR="$cli_bin" KEDGR_CONFIG="$cfg" KEDGR_TOKEN_STORE=none KEDGR_TEST_FAKE_TOKEN="bty.fake" \
+      k_man todo dev "$staged" "${parts[@]}" 2>&1)" || rc=$?
+    expect_code "released_cli: k_man $spec exits non-zero (not usage 2)" 1 "$((rc != 0 && rc != 2 ? 1 : 0))" "rc=$rc out=$out"
+    expect_contains "released_cli: k_man $spec reached configured endpoint" "$out" "agent connection failed at 127.0.0.1:1: connection refused"
+  done
 }
 
 test_secret_put_names_project_environment_folder_and_registry() {
@@ -299,17 +330,148 @@ EOF
 }
 
 test_registry_binding_is_read_back() {
-  local unbound_json='{"missing":[{"name":"GHCR_TOKEN","needed_by":["registry ghcr.io"]}],"secrets":[{"name":"GHCR_TOKEN","registry":""}]}'
-  local bound_json='{"missing":[],"secrets":[{"name":"GHCR_TOKEN","registry":"ghcr.io"},{"name":"POSTGRES_PASSWORD","registry":""}]}'
+  local fake="$TEST_ROOT/fake-secret-list"
+  local resp_file="$TEST_ROOT/secret-list-resp.json"
+  local arg_log="$TEST_ROOT/secret-list-args.log"
+  cat > "$fake" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" > "$arg_log"
+cat "$resp_file"
+EOF
+  chmod +x "$fake"
 
-  local unbound_rc=0 bound_rc=0
-  jq -e '(.missing | length == 0) and ([.secrets[] | select(.name=="GHCR_TOKEN")] | length==1 and .[0].registry=="ghcr.io")' \
-    <<<"$unbound_json" >/dev/null 2>&1 || unbound_rc=$?
-  jq -e '(.missing | length == 0) and ([.secrets[] | select(.name=="GHCR_TOKEN")] | length==1 and .[0].registry=="ghcr.io")' \
-    <<<"$bound_json" >/dev/null 2>&1 || bound_rc=$?
+  # Case 1: missing is empty, but GHCR_TOKEN has empty registry "" -> must die (H2-2).
+  printf '{"missing":[],"secrets":[{"name":"GHCR_TOKEN","registry":""}]}\n' > "$resp_file"
+  local out1 rc1=0
+  out1="$(KEDGR="$fake" secret_binding_check todo dev /d GHCR_TOKEN ghcr.io 2>&1)" || rc1=$?
+  expect_code "registry_binding: unbound secret with empty missing dies" 1 "$((rc1 != 0 ? 1 : 0))" "$out1"
 
-  expect_code "registry_binding: unbound secret fails F25 check" 1 "$((unbound_rc != 0 ? 1 : 0))" ""
-  expect_code "registry_binding: bound secret passes F25 check" 0 "$bound_rc" ""
+  # Case 2: GHCR_TOKEN has right registry, but missing is non-empty -> must die (H2-2).
+  printf '{"missing":[{"name":"POSTGRES_PASSWORD","needed_by":["app postgres"]}],"secrets":[{"name":"GHCR_TOKEN","registry":"ghcr.io"}]}\n' > "$resp_file"
+  local out2 rc2=0
+  out2="$(KEDGR="$fake" secret_binding_check todo dev /d GHCR_TOKEN ghcr.io 2>&1)" || rc2=$?
+  expect_code "registry_binding: non-empty missing with right registry dies" 1 "$((rc2 != 0 ? 1 : 0))" "$out2"
+
+  # Case 3: missing is empty and GHCR_TOKEN bound to ghcr.io -> passes.
+  printf '{"missing":[],"secrets":[{"name":"GHCR_TOKEN","registry":"ghcr.io"},{"name":"POSTGRES_PASSWORD","registry":""}]}\n' > "$resp_file"
+  local out3 rc3=0
+  out3="$(KEDGR="$fake" secret_binding_check todo dev /d GHCR_TOKEN ghcr.io 2>&1)" || rc3=$?
+  expect_code "registry_binding: bound secret with no missing passes" 0 "$rc3" "$out3"
+  expect_eq "registry_binding: invoked k_man secret list --json" \
+    "secret list --json -e dev --project todo --manifest-dir /d" \
+    "$(cat "$arg_log")"
+}
+
+test_deploy_compose_handles_mapped_secret_var() {
+  # H2-5: Kedgr v3.0.0 marshals mapped env.secret entries as {"VAR":"SECRET"}.
+  local mdir="$TEST_ROOT/mapped-sec-dir"
+  local fake_k="$TEST_ROOT/fake-kedgr-mapped"
+  local dshim="$TEST_ROOT/dshim-mapped"
+  local env_log="$TEST_ROOT/mapped-compose-env.log"
+  local k_log="$TEST_ROOT/mapped-kedgr.log"
+  mkdir -p "$mdir/deploy" "$dshim"
+  printf 'services:\n  db:\n    image: postgres:17.2-alpine\n' > "$mdir/deploy/db.yml"
+  : > "$env_log"
+  : > "$k_log"
+
+  cat > "$fake_k" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "config" && "\${2:-}" == "show" ]]; then
+  cat <<'JSON'
+{
+  "project": "todo",
+  "network": "",
+  "apps": {
+    "db": {
+      "kind": "compose",
+      "file": "deploy/db.yml",
+      "env": {
+        "plain": {"DB_USER": "todo"},
+        "secret": [{"CUSTOM_DB_PASS": "POSTGRES_PASSWORD"}, "PLAIN_SECRET"]
+      }
+    }
+  }
+}
+JSON
+  exit 0
+fi
+printf '%s\n' "\$*" >> "$k_log"
+printf '{"state":"succeeded"}\n'
+EOF
+  chmod +x "$fake_k"
+
+  cat > "$dshim/docker" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "compose" ]]; then
+  env | sort > "$env_log"
+  printf 'postgres:17.2-alpine\n'
+  exit 0
+fi
+exit 99
+EOF
+  chmod +x "$dshim/docker"
+
+  local out rc=0
+  out="$(
+    PATH="$dshim:$PATH" KEDGR="$fake_k" bash -euo pipefail -c '
+      source "$1/lib.sh"
+      source "$1/images.sh"
+      source "$1/kedgr.sh"
+      registry_has() { return 0; }
+      deploy_compose todo dev "$2" db
+    ' -- "$HARNESS_DIR" "$mdir" 2>&1
+  )" || rc=$?
+  expect_code "deploy_compose_mapped_secret: exits 0" 0 "$rc" "$out"
+  local captured_env
+  captured_env="$(cat "$env_log")"
+  expect_contains "deploy_compose_mapped_secret: exports mapped VAR name" "$captured_env" "CUSTOM_DB_PASS=harness-secret-placeholder"
+  expect_contains "deploy_compose_mapped_secret: exports string secret name" "$captured_env" "PLAIN_SECRET=harness-secret-placeholder"
+  expect_not_contains "deploy_compose_mapped_secret: does not pass raw JSON key" "$captured_env" '{"CUSTOM_DB_PASS"'
+}
+
+test_server_forward_reports_ssh_stderr_on_failure() {
+  # H2-6: server_forward captures ssh stderr on failure and does not hang on success.
+  local shim_fail="$TEST_ROOT/ssh-fwd-fail"
+  local shim_ok="$TEST_ROOT/ssh-fwd-ok"
+  mkdir -p "$shim_fail" "$shim_ok"
+
+  cat > "$shim_fail/ssh" <<'EOF'
+#!/usr/bin/env bash
+echo "Error: remote port forwarding failed for listen port 5000" >&2
+exit 255
+EOF
+  chmod +x "$shim_fail/ssh"
+
+  cat > "$shim_ok/ssh" <<'EOF'
+#!/usr/bin/env bash
+# Simulate ssh -f backgrounding a child that inherits stderr before parent exits 0.
+( sleep 2 ) &
+exit 0
+EOF
+  chmod +x "$shim_ok/ssh"
+
+  local fail_out fail_rc=0
+  fail_out="$(
+    PATH="$shim_fail:$PATH" bash -euo pipefail -c '
+      source "$1/lib.sh"
+      source "$1/servers.sh"
+      server_forward dev1 5000
+    ' -- "$HARNESS_DIR" 2>&1
+  )" || fail_rc=$?
+  expect_code "server_forward_fail: exits non-zero" 1 "$((fail_rc != 0 ? 1 : 0))" "$fail_out"
+  expect_contains "server_forward_fail: reports port and server" "$fail_out" "reverse forward of 5000 to dev1 failed"
+  expect_contains "server_forward_fail: includes ssh stderr diagnostic" "$fail_out" "remote port forwarding failed for listen port 5000"
+
+  local ok_out ok_rc=0
+  # shellcheck disable=SC2016 # $1 is expanded by inner bash -c
+  ok_out="$(
+    PATH="$shim_ok:$PATH" timeout -k 2 5 bash -euo pipefail -c '
+      source "$1/lib.sh"
+      source "$1/servers.sh"
+      server_forward dev1 5000
+    ' -- "$HARNESS_DIR" 2>&1
+  )" || ok_rc=$?
+  expect_code "server_forward_ok: returns 0 without hanging" 0 "$ok_rc" "$ok_out"
 }
 
 test_pinned_digest_accepts_history_and_stack_refs() {
@@ -517,6 +679,8 @@ test_secret_put_names_project_environment_folder_and_registry
 test_kedgr_fetch_refuses_a_wrong_checksum
 test_kedgr_fetch_with_a_bundle_downloads_nothing
 test_registry_binding_is_read_back
+test_deploy_compose_handles_mapped_secret_var
+test_server_forward_reports_ssh_stderr_on_failure
 test_pinned_digest_accepts_history_and_stack_refs
 test_deploy_image_checks_local_digest
 test_registry_name_maps_each_kind_of_reference

@@ -118,8 +118,13 @@ DOCKER_HOST=unix:///var/tmp/berthy-phase2/docker.sock \
 
 ## Exporting only `rootfs.tar` (H1 bootstrap)
 
-When only the runner rootfs is needed (for example, to run H1 ownership tests on
-an offline daemon):
+A rootfs-only directory (without `index.tsv` and image archives) is the H1
+bootstrap only (for `noop` and H1 ownership tests). Any offline run that starts
+fixture servers or uses `images_ready` (including `todo-dev`, `images.test.sh`,
+and `peek.test.sh` via `HARNESS_TEST_BUNDLE`) requires a full bundle with
+`index.tsv` produced by `harness/run.sh --save`.
+
+When only the runner rootfs is needed:
 
 ```bash
 DOCKER_HOST=npipe:////./pipe/dockerDesktopLinuxEngine bash -eu -c '
@@ -140,13 +145,18 @@ On Linux with internet (GitHub Actions or local Linux host):
 DOCKER_HOST=unix:///var/run/docker.sock bash harness/tests/run.sh
 ```
 
-On an offline Linux daemon (such as the isolated WSL daemon), pass a saved bundle
-from the same revision (`HARNESS_TEST_BUNDLE`) and/or H1 bootstrap archives:
+On an offline Linux daemon (such as the isolated WSL daemon), pass a full saved
+bundle from the same revision (`HARNESS_TEST_BUNDLE`, which includes `index.tsv`
+and the saved images) together with `HARNESS_TEST_ROOTFS` (and optionally
+`HARNESS_TEST_SERVER_TAR` / `HARNESS_TEST_APP_TAR` for H1's 3-level
+disjoint-subnet test):
 
 ```bash
 DOCKER_HOST=unix:///var/tmp/berthy-phase2/docker.sock \
 HARNESS_TEST_ROOTFS=/path/to/bundle/runner/rootfs.tar \
 HARNESS_TEST_BUNDLE=/path/to/bundle \
+HARNESS_TEST_SERVER_TAR=/path/to/server.tar \
+HARNESS_TEST_APP_TAR=/path/to/alpine.tar \
   bash harness/tests/run.sh
 ```
 
