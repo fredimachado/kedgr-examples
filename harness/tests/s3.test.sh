@@ -51,6 +51,62 @@ test_backup_new_pair_finds_one_payload_and_its_sidecar() {
 }
 test_backup_new_pair_refuses_two_new_payloads() { reject backup_new_pair '' $'x.gz\nx.json\ny.db\ny.json'; }
 test_backup_new_pair_refuses_a_lone_sidecar() { reject backup_new_pair '' x.json; }
+test_backup_added_refuses_an_encrypted_state_suffix() { reject backup_added '' $'x.db.enc\nx.json' x.db.enc; }
+test_backup_new_pair_refuses_an_encrypted_state_suffix() { reject backup_new_pair '' $'x.db.enc\nx.json'; }
+
+fake_s3_response() {
+  FAKE_HTTP_CODE="$1" FAKE_BODY="$2" FAKE_CONTENT_RANGE="$3"
+  export S3_ACCESS_KEY=test S3_SECRET_KEY=test
+  # shellcheck disable=SC2329 # _s3_request invokes this fake transport.
+  curl() {
+    local output="" headers=""
+    while (( $# )); do
+      case "$1" in
+        -o) output="$2"; shift 2 ;;
+        -D|--dump-header) headers="$2"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    printf '%s' "$FAKE_BODY" > "$output"
+    if [[ -n "$headers" ]]; then
+      printf 'HTTP/1.1 %s response\r\n' "$FAKE_HTTP_CODE" > "$headers"
+      if [[ -n "$FAKE_CONTENT_RANGE" ]]; then printf 'Content-Range: %s\r\n' "$FAKE_CONTENT_RANGE" >> "$headers"; fi
+      printf '\r\n' >> "$headers"
+    fi
+    printf '%s' "$FAKE_HTTP_CODE"
+  }
+}
+reject_get_without_output() {
+  if (s3_get http://127.0.0.1:9000 bucket key "$@") > "$TEST_ROOT/rejected-body" 2> "$TEST_ROOT/get-error"; then
+    echo 'unexpected GET success' >&2
+    return 1
+  fi
+  [[ ! -s "$TEST_ROOT/rejected-body" ]]
+}
+test_get_refuses_206_for_a_full_object() {
+  fake_s3_response 206 0123456789abcdef 'bytes 0-15/32'
+  reject_get_without_output
+}
+test_get_refuses_200_for_a_range() {
+  fake_s3_response 200 0123456789abcdef ''
+  reject_get_without_output 0-15
+}
+test_get_refuses_a_short_range_without_printing_it() {
+  fake_s3_response 206 012 'bytes 0-15/32'
+  reject_get_without_output 0-15
+}
+test_get_refuses_a_mismatched_content_range() {
+  fake_s3_response 206 0123456789abcdef 'bytes 16-31/32'
+  reject_get_without_output 0-15
+}
+test_get_refuses_a_missing_content_range() {
+  fake_s3_response 206 0123456789abcdef ''
+  reject_get_without_output 0-15
+}
+test_get_accepts_a_complete_matching_range() {
+  fake_s3_response 206 0123456789abcdef 'bytes 0-15/32'
+  [[ "$(s3_get http://127.0.0.1:9000 bucket key 0-15)" == 0123456789abcdef ]]
+}
 
 RUN='{"id":7,"size":32,"sha256":"abc","key":"x.tar.gz"}'
 BACKUP='{"format":"berthy-volume-tar-gzip-1","project":"p","environment":"e","backup":"daily","app":"api","volume":"data","docker_volume":"p-e-data","size":32,"sha256":"abc","started":"2026-12-15T00:00:00Z","finished":"2026-12-15T00:00:01Z","run_id":7,"changed_files":1}'
@@ -85,6 +141,35 @@ test_keys_fails_on_a_truncated_listing() {
   # shellcheck disable=SC2329 # s3_keys invokes this replacement request helper.
   _s3_request() { cat "$TEST_ROOT/truncated.xml"; }
   reject s3_keys http://127.0.0.1:9000 bucket ''
+}
+test_keys_refuses_an_unclosed_contents_record() {
+  # shellcheck disable=SC2329 # s3_keys invokes this replacement request helper.
+  _s3_request() { printf '%s' '<ListBucketResult><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><Contents><Key>x</Key></ListBucketResult>'; }
+  reject s3_keys http://127.0.0.1:9000 bucket ''
+}
+test_keys_refuses_records_with_duplicate_or_missing_keys() {
+  # shellcheck disable=SC2329 # s3_keys invokes this replacement request helper.
+  _s3_request() { printf '%s' '<ListBucketResult><KeyCount>2</KeyCount><IsTruncated>false</IsTruncated><Contents><Key>x</Key><Key>y</Key></Contents><Contents></Contents></ListBucketResult>'; }
+  reject s3_keys http://127.0.0.1:9000 bucket ''
+}
+test_keys_accepts_complete_records_and_an_empty_listing() {
+  local xml='<ListBucketResult><KeyCount>2</KeyCount><IsTruncated>false</IsTruncated><Contents><Key>x</Key></Contents><Contents><Key>y</Key></Contents></ListBucketResult>'
+  [[ "$(_s3_parse_keys <<< "$xml")" == $'x\ny' ]]
+  xml='<ListBucketResult><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>'
+  [[ -z "$(_s3_parse_keys <<< "$xml")" ]]
+}
+
+test_issued_certificate_check_refuses_a_wrong_ip() {
+  # Inject a wrong SAN into the real test to prove its assertion rejects it.
+  eval "$(declare -f ca_issue | sed '1s/ca_issue/_real_ca_issue/')"
+  # shellcheck disable=SC2329 # The certificate test calls this injected issuer.
+  ca_issue() { _real_ca_issue "$1" "$2" 127.0.0.2; }
+  local output
+  if output="$(test_issued_certificate_verifies_against_the_ca_for_its_ip 2>&1)"; then
+    printf 'wrong-IP certificate was accepted:\n%s\n' "$output" >&2
+    return 1
+  fi
+  [[ "$output" == *'IP address mismatch'* ]]
 }
 test_issued_certificate_verifies_against_the_ca_for_its_ip() {
   need ca_make
