@@ -1,0 +1,42 @@
+name: Harness
+
+on:
+  push:
+    paths:
+      - 'harness/**'
+      - '.github/workflows/harness.yml'
+  pull_request:
+    paths:
+      - 'harness/**'
+      - '.github/workflows/harness.yml'
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: harness-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Harness lint and tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: ShellCheck
+        run: shellcheck harness/*.sh harness/scenarios/*.sh harness/tests/*.sh
+
+      - name: Run harness tests
+        env:
+          DOCKER_HOST: unix:///var/run/docker.sock
+        run: bash harness/tests/run.sh
+
+      - name: Run noop scenario
+        env:
+          DOCKER_HOST: unix:///var/run/docker.sock
+        run: bash harness/run.sh noop

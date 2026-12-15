@@ -35,6 +35,11 @@ with `-e prod`.
 For the user guide, see the
 [Kedgr repository](https://github.com/fredimachado/kedgr/blob/main/docs/user-guide.md).
 
+## Verification
+
+[`harness/`](harness/README.md) runs isolated verification scenarios in
+disposable fixture clusters, each inside its own private Docker daemon.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

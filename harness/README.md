@@ -1,0 +1,100 @@
+# Verification harness
+
+`harness/` runs isolated verification scenarios in disposable fixture clusters.
+Each scenario gets its own private Docker daemon inside one privileged runner
+container on the caller's daemon, so scenarios never collide with each other or
+with existing containers, volumes, networks or image tags on the caller's
+machine.
+
+## Design
+
+- **One container per scenario.** `harness/run.sh A B` runs each scenario in its
+  own child shell with a fresh `RUN_ID` (`kx-<8 hex>`), unique ownership token
+  label, private `DOCKER_CONFIG`/`HOME`, and its own `EXIT` trap cleanup before
+  the next scenario starts.
+- **Signals.** `run.sh` traps `INT` and `TERM`, forwards `TERM` to the active
+  scenario child, waits for its container cleanup to finish, and starts no
+  further scenario.
+- **No tags or loads on the caller's daemon.** The runner image is built with
+  `docker build --iidfile` and no `-t`, and run by image ID. On machines with
+  internet it builds `harness/runner/Dockerfile` (base pinned by digest). On
+  offline machines it builds `harness/runner/Dockerfile.rootfs` (`FROM scratch`,
+  `ADD rootfs.tar /`) with `--network=none`. Cached untagged runner images are
+  never deleted by the harness.
+- **Private Docker client config and builder fallback.** `outer_env` requires
+  `DOCKER_HOST` to be set (it never reads contexts from `~/.docker/config.json`)
+  and points `DOCKER_CONFIG` and `HOME` at empty per-run directories. When
+  `docker buildx version` is unavailable under that empty config, `runner_image`
+  falls back to `DOCKER_BUILDKIT=0`.
+- **Disjoint subnets across all nesting levels.**
+  - Disposable test daemon (`harness/tests/daemon.sh`): `172.22.0.0/24` (`docker0`), `172.23.0.0/16` (pool)
+  - Level 1 run daemon (`harness/outer.sh`): `172.24.0.0/24` (`docker0`), `172.25.0.0/16` (pool)
+  - Level 1 `servers` bridge (`harness/servers.sh`): `172.26.0.0/24`
+  - Level 2 fixture servers (`harness/server/daemon.json`): `172.27.0.0/24` (`docker0`), `172.28.0.0/16` (pool)
+
+## Usage
+
+Always select the target daemon with `DOCKER_HOST` (contexts are not read):
+
+```bash
+DOCKER_HOST=unix:///var/run/docker.sock bash harness/run.sh noop
+```
+
+Keep the run container for inspection:
+
+```bash
+DOCKER_HOST=unix:///var/run/docker.sock bash harness/run.sh --keep noop
+```
+
+Run offline using a directory containing `runner/rootfs.tar` and
+`runner/rootfs.sha256`:
+
+```bash
+DOCKER_HOST=unix:///var/tmp/berthy-phase2/docker.sock \
+  bash harness/run.sh --images /path/to/bundle noop
+```
+
+## Exporting a `rootfs.tar` for offline daemons
+
+On a machine with internet (for example, Docker Desktop in Git Bash or a Linux
+host):
+
+```bash
+DOCKER_HOST=npipe:////./pipe/dockerDesktopLinuxEngine bash -eu -c '
+  source harness/lib.sh
+  source harness/outer.sh
+  tmp=$(mktemp -d)
+  trap "rm -rf -- \"$tmp\"" EXIT
+  outer_env "$tmp"
+  id=$(runner_image)
+  runner_rootfs_export "$id" /path/to/bundle
+'
+```
+
+This creates `/path/to/bundle/runner/rootfs.tar` and `rootfs.sha256` from a
+created, never-started container and removes that container by ID.
+
+## Running the tests
+
+On Linux (WSL or GitHub Actions):
+
+```bash
+DOCKER_HOST=unix:///var/run/docker.sock bash harness/tests/run.sh
+```
+
+On an offline Linux daemon (such as the isolated WSL daemon), pass the exported
+`rootfs.tar` (and optionally a saved `harness/server/Dockerfile` image tar for
+the 3-level disjoint-subnet test):
+
+```bash
+DOCKER_HOST=unix:///var/tmp/berthy-phase2/docker.sock \
+HARNESS_TEST_ROOTFS=/path/to/bundle/runner/rootfs.tar \
+HARNESS_TEST_SERVER_TAR=/path/to/server.tar \
+  bash harness/tests/run.sh
+```
+
+The disposable-daemon tests run on Linux only (`harness/tests/daemon.sh` mounts
+a Unix socket owned by the caller's group and keeps its temp root under
+`/var/tmp` so `/usr/local/bin/dind` does not shadow bind mounts with a `/tmp`
+tmpfs). On Docker Desktop, those tests are skipped with a message while the
+host-side tests and `harness/run.sh` itself still run.
