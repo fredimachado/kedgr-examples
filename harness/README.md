@@ -19,8 +19,15 @@ machine.
   `docker build --iidfile` and no `-t`, and run by image ID. On machines with
   internet it builds `harness/runner/Dockerfile` (base pinned by digest). On
   offline machines it builds `harness/runner/Dockerfile.rootfs` (`FROM scratch`,
-  `ADD rootfs.tar /`) with `--network=none`. Cached untagged runner images are
-  never deleted by the harness.
+  `ADD rootfs.tar /`) with `--network=none`. Before building, `run.sh` records
+  existing image IDs; after the run, it removes the runner image by ID without
+  `--force` only if this invocation's build created it (pre-existing images are
+  never touched, and an in-use refusal is reported without failing the run).
+- **Failed-run diagnostics.** When a run fails (without `--keep`), `run_cleanup`
+  captures the runner's `docker logs` and saves `/logs` into a private (`0700`)
+  directory under `HARNESS_FAILED_LOGS_DIR` (default `${TMPDIR:-/tmp}`),
+  printing `Failed run logs saved: <path>` to stderr. Passing runs leave no
+  log directory behind.
 - **Private Docker client config and builder fallback.** `outer_env` requires
   `DOCKER_HOST` to be set (it never reads contexts from `~/.docker/config.json`)
   and points `DOCKER_CONFIG` and `HOME` at empty per-run directories. When
@@ -90,6 +97,7 @@ the 3-level disjoint-subnet test):
 DOCKER_HOST=unix:///var/tmp/berthy-phase2/docker.sock \
 HARNESS_TEST_ROOTFS=/path/to/bundle/runner/rootfs.tar \
 HARNESS_TEST_SERVER_TAR=/path/to/server.tar \
+HARNESS_TEST_APP_TAR=/path/to/alpine.tar \
   bash harness/tests/run.sh
 ```
 

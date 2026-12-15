@@ -2,6 +2,8 @@ name: Harness
 
 on:
   push:
+    branches:
+      - main
     paths:
       - 'harness/**'
       - '.github/workflows/harness.yml'
@@ -23,6 +25,8 @@ jobs:
   test:
     name: Harness lint and tests
     runs-on: ubuntu-latest
+    # Measured cold run (runner build + full suite incl. server image build + noop): ~5 min; 4x headroom.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -31,12 +35,25 @@ jobs:
       - name: ShellCheck
         run: shellcheck harness/*.sh harness/scenarios/*.sh harness/tests/*.sh
 
+      - name: Prepare failed-run log directory
+        run: mkdir -p "$RUNNER_TEMP/harness-failed-logs"
+
       - name: Run harness tests
         env:
           DOCKER_HOST: unix:///var/run/docker.sock
+          HARNESS_FAILED_LOGS_DIR: ${{ runner.temp }}/harness-failed-logs
         run: bash harness/tests/run.sh
 
       - name: Run noop scenario
         env:
           DOCKER_HOST: unix:///var/run/docker.sock
+          HARNESS_FAILED_LOGS_DIR: ${{ runner.temp }}/harness-failed-logs
         run: bash harness/run.sh noop
+
+      - name: Upload failed-run logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: harness-failed-logs
+          path: ${{ runner.temp }}/harness-failed-logs
+          if-no-files-found: ignore
