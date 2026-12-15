@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# shellcheck source-path=SCRIPTDIR
+set -euo pipefail
+
+SCENARIO="${1:?usage: inner.sh SCENARIO}"
+
+unset DOCKER_HOST DOCKER_CONTEXT
+export HOME=/harness/home
+export DOCKER_CONFIG=/harness/home/docker-config
+export KEDGR_CONFIG=/harness/home/cli.json
+export KEDGR_TOKEN_STORE=none
+mkdir -p "$HOME" "$DOCKER_CONFIG"
+
+# shellcheck source=./lib.sh
+source /src/harness/lib.sh
+# shellcheck source=./servers.sh
+source /src/harness/servers.sh
+
+scenario_file=""
+if [[ -n "${HARNESS_SCENARIOS_DIR:-}" && -f "$HARNESS_SCENARIOS_DIR/$SCENARIO.sh" ]]; then
+  scenario_file="$HARNESS_SCENARIOS_DIR/$SCENARIO.sh"
+elif [[ -f "/src/harness/scenarios/$SCENARIO.sh" ]]; then
+  scenario_file="/src/harness/scenarios/$SCENARIO.sh"
+else
+  die "unknown scenario: $SCENARIO"
+fi
+
+# shellcheck source=/dev/null
+source "$scenario_file"
