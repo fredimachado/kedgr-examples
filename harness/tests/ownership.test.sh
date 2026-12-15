@@ -55,19 +55,16 @@ prepare_rootfs_bundle() {
     cp -- "$HARNESS_TEST_ROOTFS" "$out/runner/rootfs.tar"
     (cd "$out/runner" && sha256sum rootfs.tar | sed 's/ \*/  /' > rootfs.sha256)
   else
-    local before_f="$TEST_ROOT/export-before.txt" id
-    (
-      DOCKER_HOST="$CALLER_HOST" outer_env "$TEST_ROOT/export-env"
-      runner_image_record_before "$before_f"
-    )
+    local build_tok id
+    build_tok="$(rand_hex 16)"
     id="$(
       DOCKER_HOST="$CALLER_HOST" outer_env "$TEST_ROOT/export-env"
-      DOCKER_HOST="$CALLER_HOST" runner_image
+      DOCKER_HOST="$CALLER_HOST" runner_image "" "$build_tok"
     )"
     (
       DOCKER_HOST="$CALLER_HOST" outer_env "$TEST_ROOT/export-env"
       runner_rootfs_export "$id" "$out"
-      runner_image_cleanup "$id" "$before_f"
+      runner_image_cleanup "$id" "$build_tok"
     )
   fi
 }
@@ -242,7 +239,7 @@ test_f3_disposable_daemon_cleans_up_when_start_fails() {
   local out rc=0
   out="$(
     DOCKER_HOST="$DOCKER_HOST" \
-    HARNESS_TEST_ROOTFS="${HARNESS_TEST_ROOTFS:-$BUNDLE_DIR/runner/rootfs.tar}" \
+    HARNESS_TEST_ROOTFS="$BUNDLE_DIR/runner/rootfs.tar" \
     TEST_DAEMON_CMD="/nonexistent-binary-f3" \
     bash -eu -c '
       HARNESS_DIR="$1"
@@ -525,62 +522,332 @@ EOF
   fi
 }
 
-# O1: Two runs leave docker images -a unchanged; pre-existing runner image with same ID survives.
-test_o1_runner_image_cleanup_and_preexisting_survival() {
+# F8 (round 2): HARNESS_FAILED_LOGS_DIR pointing at an existing regular file must
+# report the save failure without printing a misleading saved message, and STILL
+# remove the container and its anonymous volume.
+test_f8_unusable_failed_logs_dir_still_removes_container_and_volume() {
+  mkdir -p "$SCENARIOS_TMP"
+  cat > "$SCENARIOS_TMP/f8-unusable-fail.sh" <<'EOF'
+#!/usr/bin/env bash
+echo "diag-unusable" > /logs/diag.txt
+exit 1
+EOF
+
+  local bad_file="$TEST_DAEMON_DIR/tmp/f8-not-a-dir"
+  touch "$bad_file"
+
+  local before_ps before_vol
+  before_ps="$(complete_listing docker ps -aq --no-trunc | sort)"
+  before_vol="$(complete_listing docker volume ls -q | sort)"
+
   local -a extra=()
   [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
+  local out rc=0
+  out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_FAILED_LOGS_DIR="$bad_file" HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" \
+    bash "$HARNESS_DIR/run.sh" "${extra[@]}" f8-unusable-fail 2>&1)" || rc=$?
 
-  # Part 1: Starting with no runner image on the disposable daemon, two consecutive runs
-  # leave docker images -a identical to before (each newly-built runner image is removed).
-  local existing_img
-  for existing_img in $(complete_listing docker images -aq --no-trunc); do
-    docker rmi "$existing_img" >/dev/null 2>&1 || true
-  done
-  local before_all
-  before_all="$(complete_listing docker images -aq --no-trunc | sort)"
-  local out1 rc1=0 out2 rc2=0
-  out1="$(TMPDIR="$TEST_DAEMON_DIR/tmp" bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || rc1=$?
-  out2="$(TMPDIR="$TEST_DAEMON_DIR/tmp" bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || rc2=$?
-  expect_code "o1_two_runs: run 1 exits 0" 0 "$rc1" "$out1"
-  expect_code "o1_two_runs: run 2 exits 0" 0 "$rc2" "$out2"
-  local after_all
-  after_all="$(complete_listing docker images -aq --no-trunc | sort)"
-  expect_eq "o1_two_runs: docker images -a identical after two runs" "$before_all" "$after_all"
+  local after_ps after_vol
+  after_ps="$(complete_listing docker ps -aq --no-trunc | sort)"
+  after_vol="$(complete_listing docker volume ls -q | sort)"
 
-  # Part 2: An image that existed before the build with the same ID survives.
-  # Legacy builder (DOCKER_BUILDKIT=0) returns the exact same image ID on cache hit.
-  local shim="$TEST_DAEMON_DIR/tmp/shim-o1-legacy"
+  expect_code "f8_unusable_logs: exits non-zero" 1 "$((rc != 0 ? 1 : 0))" "$out"
+  expect_contains "f8_unusable_logs: reports failure to save logs" "$out" "failed to save logs"
+  expect_not_contains "f8_unusable_logs: no misleading saved message" "$out" "Failed run logs saved:"
+  expect_eq "f8_unusable_logs: container still removed" "$before_ps" "$after_ps"
+  expect_eq "f8_unusable_logs: volume still removed" "$before_vol" "$after_vol"
+}
+
+# F5 (round 2): Create client that never returns on its own is bounded by
+# HARNESS_SETTLE_TIMEOUT, prints run ID + token, and exits non-zero.
+test_f5_stalled_create_bounds_wait_and_reconciles() {
+  local shim="$TEST_DAEMON_DIR/tmp/shim-f5-stall"
+  local inflight="$TEST_DAEMON_DIR/tmp/f5-stall-inflight"
   mkdir -p "$shim"
+  rm -f "$inflight"
+
   cat > "$shim/docker" <<EOF
 #!/usr/bin/env bash
-if [[ "\${1:-}" == "buildx" ]]; then
+if [[ "\${1:-}" == "run" ]]; then
+  trap '' TERM
+  touch "$inflight"
+  sleep 60
   exit 1
 fi
 exec "$REAL_DOCKER" "\$@"
 EOF
   chmod +x "$shim/docker"
 
-  local pre_id
-  pre_id="$(
-    PATH="$shim:$PATH" outer_env "$TEST_DAEMON_DIR/tmp/o1-pre"
-    if [[ -n "${HARNESS_TEST_ROOTFS:-}" ]]; then
-      PATH="$shim:$PATH" runner_image "$BUNDLE_DIR"
-    else
-      PATH="$shim:$PATH" runner_image
+  local before_ps
+  before_ps="$(complete_listing docker ps -aq --no-trunc | sort)"
+
+  local -a extra=()
+  [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
+  local out_file="$TEST_DAEMON_DIR/tmp/f5-stall.out"
+  local t0 t1 elapsed
+  t0=$SECONDS
+  TMPDIR="$TEST_DAEMON_DIR/tmp" \
+  HARNESS_RUN_ID="kx-f5stall1" \
+  HARNESS_CREATE_TIMEOUT=15 \
+  HARNESS_SETTLE_TIMEOUT=2 \
+  HARNESS_CHILD_CLEANUP_TIMEOUT=12 \
+  PATH="$shim:$PATH" \
+    bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop >"$out_file" 2>&1 &
+  local rpid=$!
+
+  local reached=0 i
+  for i in $(seq 1 100); do
+    if [[ -f "$inflight" ]]; then
+      reached=1
+      break
     fi
-  )"
-  local before_pre
-  before_pre="$(complete_listing docker images -aq --no-trunc | sort)"
+    sleep 0.1
+  done
+  expect_code "f5_stalled_create: entered stalled docker run" 1 "$reached" "$(cat "$out_file")"
+
+  kill -TERM "$rpid"
+  local rc=0
+  wait "$rpid" || rc=$?
+  t1=$SECONDS
+  elapsed=$((t1 - t0))
+
+  local out
+  out="$(cat "$out_file")"
+  expect_code "f5_stalled_create: exits non-zero" 1 "$((rc != 0 ? 1 : 0))" "$out"
+  expect_code "f5_stalled_create: finished well before 60s hang" 1 "$((elapsed < 20 ? 1 : 0))" "elapsed=${elapsed}s"
+  expect_contains "f5_stalled_create: prints run ID" "$out" "kx-f5stall1"
+  expect_contains "f5_stalled_create: reports unresolved ownership" "$out" "ownership unresolved"
+  expect_eq "f5_stalled_create: no identifiable container left" "$before_ps" "$(complete_listing docker ps -aq --no-trunc | sort)"
+}
+
+# F13 (round 2): Two concurrent invocations (B pauses after its build until A finishes
+# and cleans up) both get unique labeled images, both pass, and B's image survives until
+# B's own cleanup.
+test_f13_concurrent_invocations_preserve_each_others_image() {
+  local shim_b="$TEST_DAEMON_DIR/tmp/shim-f13-b"
+  local b_built="$TEST_DAEMON_DIR/tmp/f13-b-built"
+  local b_iid_file="$TEST_DAEMON_DIR/tmp/f13-b.iid"
+  local release_b="$TEST_DAEMON_DIR/tmp/f13-release-b"
+  mkdir -p "$shim_b"
+  rm -f "$b_built" "$b_iid_file" "$release_b"
+
+  cat > "$shim_b/docker" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "build" ]]; then
+  "$REAL_DOCKER" "\$@"
+  rc=\$?
+  for ((i=1; i<=\$#; i++)); do
+    if [[ "\${!i}" == "--iidfile" ]]; then
+      next=\$((i+1))
+      [[ -s "\${!next}" ]] && cp "\${!next}" "$b_iid_file"
+    fi
+  done
+  touch "$b_built"
+  for _ in \$(seq 1 300); do
+    [[ -f "$release_b" ]] && break
+    sleep 0.1
+  done
+  exit \$rc
+fi
+exec "$REAL_DOCKER" "\$@"
+EOF
+  chmod +x "$shim_b/docker"
+
+  local -a extra=()
+  [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
+
+  TMPDIR="$TEST_DAEMON_DIR/tmp" PATH="$shim_b:$PATH" \
+    bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop >"$TEST_DAEMON_DIR/tmp/f13-b.out" 2>&1 &
+  local pb=$!
+
+  local built=0 i
+  for i in $(seq 1 120); do
+    if [[ -f "$b_built" ]]; then
+      built=1
+      break
+    fi
+    sleep 0.1
+  done
+  expect_code "f13_concurrent: run B finished build and paused" 1 "$built" "$(cat "$TEST_DAEMON_DIR/tmp/f13-b.out")"
+  local b_iid=""
+  [[ -s "$b_iid_file" ]] && b_iid="$(cat "$b_iid_file")"
+
+  # Run A completely while B is paused after build
+  local out_a rc_a=0
+  out_a="$(TMPDIR="$TEST_DAEMON_DIR/tmp" bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || rc_a=$?
+  expect_code "f13_concurrent: run A exits 0" 0 "$rc_a" "$out_a"
+
+  # B's image must still exist after A cleaned up
+  local b_alive=0
+  [[ -n "$b_iid" ]] && docker image inspect "$b_iid" >/dev/null 2>&1 && b_alive=1
+  expect_code "f13_concurrent: B image survives A cleanup" 1 "$b_alive" "b_iid=$b_iid"
+
+  touch "$release_b"
+  local rc_b=0
+  wait "$pb" || rc_b=$?
+  expect_code "f13_concurrent: run B exits 0" 0 "$rc_b" "$(cat "$TEST_DAEMON_DIR/tmp/f13-b.out")"
+
+  # After B finishes, B's image is gone
+  local b_gone=0
+  [[ -n "$b_iid" ]] && ! docker image inspect "$b_iid" >/dev/null 2>&1 && b_gone=1
+  expect_code "f13_concurrent: B image removed by B cleanup" 1 "$b_gone" "b_iid=$b_iid"
+}
+
+# F12 (round 2): Existing tagged image and existing untagged parent layer image survive
+# (--no-prune); two consecutive runs leave docker images -a identical.
+test_f12_existing_images_and_two_runs_images_a() {
+  local -a extra=()
+  [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
+
+  # Part 1: Two consecutive runs leave docker images -a identical.
+  local before_all
+  before_all="$(complete_listing docker images -aq --no-trunc | sort)"
+  local out1 rc1=0 out2 rc2=0
+  out1="$(TMPDIR="$TEST_DAEMON_DIR/tmp" bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || rc1=$?
+  out2="$(TMPDIR="$TEST_DAEMON_DIR/tmp" bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || rc2=$?
+  expect_code "f12_two_runs: run 1 exits 0" 0 "$rc1" "$out1"
+  expect_code "f12_two_runs: run 2 exits 0" 0 "$rc2" "$out2"
+  local after_all
+  after_all="$(complete_listing docker images -aq --no-trunc | sort)"
+  expect_eq "f12_two_runs: docker images -a identical after two runs" "$before_all" "$after_all"
+
+  # Part 2: An existing tagged image AND an existing untagged parent layer image survive.
+  local tagged_id
+  tagged_id="$(import_tiny_image "h1test-keep-tagged:1" "keep-tagged")"
+
+  local shim_leg="$TEST_DAEMON_DIR/tmp/shim-f12-leg"
+  mkdir -p "$shim_leg"
+  cat > "$shim_leg/docker" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "buildx" ]]; then exit 1; fi
+exec "$REAL_DOCKER" "\$@"
+EOF
+  chmod +x "$shim_leg/docker"
+
+  # Create an untagged parent image without our build label (same base layers as runner).
+  local parent_iid_file="$TEST_DAEMON_DIR/tmp/f12-parent.iid"
+  DOCKER_BUILDKIT=0 docker build --network=none \
+    -f "$HARNESS_DIR/runner/Dockerfile.rootfs" \
+    --iidfile "$parent_iid_file" \
+    "$BUNDLE_DIR/runner" >/dev/null 2>&1
+  local parent_id
+  parent_id="$(cat "$parent_iid_file")"
 
   local out3 rc3=0
-  out3="$(TMPDIR="$TEST_DAEMON_DIR/tmp" PATH="$shim:$PATH" bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || rc3=$?
-  expect_code "o1_preexisting: run exits 0" 0 "$rc3" "$out3"
-  local after_pre
-  after_pre="$(complete_listing docker images -aq --no-trunc | sort)"
-  expect_eq "o1_preexisting: pre-existing runner image survives" "$before_pre" "$after_pre"
-  expect_code "o1_preexisting: pre_id still inspectable" 0 "$(docker image inspect "$pre_id" >/dev/null 2>&1 && echo 0 || echo 1)" "$pre_id"
+  out3="$(TMPDIR="$TEST_DAEMON_DIR/tmp" PATH="$shim_leg:$PATH" bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || rc3=$?
+  expect_code "f12_survive: run exits 0" 0 "$rc3" "$out3"
+  expect_code "f12_survive: existing tagged image survives" 0 "$(docker image inspect "$tagged_id" >/dev/null 2>&1 && echo 0 || echo 1)" "$tagged_id"
+  expect_code "f12_survive: existing untagged parent layer image survives (--no-prune)" 0 "$(docker image inspect "$parent_id" >/dev/null 2>&1 && echo 0 || echo 1)" "$parent_id"
 
-  docker rmi "$pre_id" >/dev/null 2>&1 || true
+  docker rmi h1test-keep-tagged:1 "$parent_id" >/dev/null 2>&1 || true
+}
+
+# F12 (round 2): Inspect or rmi failure during runner image cleanup makes run.sh exit non-zero.
+test_f12_image_inspect_or_rmi_failure_fails_run() {
+  local -a extra=()
+  [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
+
+  # Case A: docker image inspect fails
+  local shim_insp="$TEST_DAEMON_DIR/tmp/shim-f12-insp"
+  local built_a="$TEST_DAEMON_DIR/tmp/f12-insp.iid"
+  mkdir -p "$shim_insp"
+  rm -f "$built_a"
+  cat > "$shim_insp/docker" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "build" ]]; then
+  "$REAL_DOCKER" "\$@"
+  rc=\$?
+  for ((i=1; i<=\$#; i++)); do
+    if [[ "\${!i}" == "--iidfile" ]]; then
+      next=\$((i+1))
+      [[ -s "\${!next}" ]] && cp "\${!next}" "$built_a"
+    fi
+  done
+  exit \$rc
+fi
+if [[ "\${1:-}" == "image" && "\${2:-}" == "inspect" ]]; then
+  echo "injected image inspect error" >&2
+  exit 1
+fi
+exec "$REAL_DOCKER" "\$@"
+EOF
+  chmod +x "$shim_insp/docker"
+  local out_a rc_a=0
+  out_a="$(TMPDIR="$TEST_DAEMON_DIR/tmp" PATH="$shim_insp:$PATH" bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || rc_a=$?
+  expect_code "f12_inspect_fail: exits non-zero" 1 "$((rc_a != 0 ? 1 : 0))" "$out_a"
+  expect_contains "f12_inspect_fail: reports inspect failure" "$out_a" "failed to inspect runner image"
+  [[ -s "$built_a" ]] && docker rmi --no-prune "$(cat "$built_a")" >/dev/null 2>&1 || true
+
+  # Case B: docker rmi fails
+  local shim_rmi="$TEST_DAEMON_DIR/tmp/shim-f12-rmi"
+  local built_b="$TEST_DAEMON_DIR/tmp/f12-rmi.iid"
+  mkdir -p "$shim_rmi"
+  rm -f "$built_b"
+  cat > "$shim_rmi/docker" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "build" ]]; then
+  "$REAL_DOCKER" "\$@"
+  rc=\$?
+  for ((i=1; i<=\$#; i++)); do
+    if [[ "\${!i}" == "--iidfile" ]]; then
+      next=\$((i+1))
+      [[ -s "\${!next}" ]] && cp "\${!next}" "$built_b"
+    fi
+  done
+  exit \$rc
+fi
+if [[ "\${1:-}" == "rmi" ]]; then
+  echo "injected rmi error" >&2
+  exit 1
+fi
+exec "$REAL_DOCKER" "\$@"
+EOF
+  chmod +x "$shim_rmi/docker"
+  local out_b rc_b=0
+  out_b="$(TMPDIR="$TEST_DAEMON_DIR/tmp" PATH="$shim_rmi:$PATH" bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || rc_b=$?
+  expect_code "f12_rmi_fail: exits non-zero" 1 "$((rc_b != 0 ? 1 : 0))" "$out_b"
+  expect_contains "f12_rmi_fail: reports rmi failure" "$out_b" "failed to remove runner image"
+  [[ -s "$built_b" ]] && docker rmi --no-prune "$(cat "$built_b")" >/dev/null 2>&1 || true
+}
+
+# F14: test_daemon_stop restores caller INT/TERM handlers and readiness timeout cleans up.
+test_f14_daemon_stop_traps_and_readiness_timeout() {
+  local trap_out
+  trap_out="$(
+    bash -eu -c '
+      source "$1/lib.sh"
+      source "$1/outer.sh"
+      source "$1/tests/daemon.sh"
+      trap "echo SENTINEL_INT" INT
+      trap "echo SENTINEL_TERM" TERM
+      test_daemon_stop || true
+      printf "INT=%s\nTERM=%s\n" "$(trap -p INT)" "$(trap -p TERM)"
+    ' -- "$HARNESS_DIR"
+  )"
+  expect_contains "f14_traps: INT handler restored" "$trap_out" "SENTINEL_INT"
+  expect_contains "f14_traps: TERM handler restored" "$trap_out" "SENTINEL_TERM"
+
+  local before_ps before_vol
+  before_ps="$(complete_listing docker ps -aq --no-trunc | sort)"
+  before_vol="$(complete_listing docker volume ls -q | sort)"
+  local out rc=0
+  out="$(
+    DOCKER_HOST="$DOCKER_HOST" \
+    HARNESS_TEST_ROOTFS="$BUNDLE_DIR/runner/rootfs.tar" \
+    TEST_DAEMON_CMD="/bin/cat" \
+    TEST_DAEMON_READY_TIMEOUT=2 \
+    bash -eu -c '
+      HARNESS_DIR="$1"
+      source "$1/lib.sh"
+      source "$1/outer.sh"
+      source "$2"
+      test_daemon_start --offline
+    ' -- "$HARNESS_DIR" "$TESTS_DIR/daemon.sh" 2>&1
+  )" || rc=$?
+
+  expect_code "f14_ready_timeout: exits non-zero" 1 "$((rc != 0 ? 1 : 0))" "$out"
+  expect_contains "f14_ready_timeout: diagnostics branch ran" "$out" "timed out waiting for disposable daemon socket"
+  expect_eq "f14_ready_timeout: container cleaned up" "$before_ps" "$(complete_listing docker ps -aq --no-trunc | sort)"
+  expect_eq "f14_ready_timeout: volume cleaned up" "$before_vol" "$(complete_listing docker volume ls -q | sort)"
 }
 
 test_cold_start_builds_runner_on_empty_disposable_daemon() {
@@ -1523,15 +1790,20 @@ if [[ -n "${TEST_DAEMON_ID:-}" ]]; then
 fi
 
 test_cold_start_builds_runner_on_empty_disposable_daemon
-test_o1_runner_image_cleanup_and_preexisting_survival
+test_f12_existing_images_and_two_runs_images_a
+test_f12_image_inspect_or_rmi_failure_fails_run
+test_f13_concurrent_invocations_preserve_each_others_image
 test_rejects_unsafe_harness_run_id
 test_f2_private_test_env_ignores_context
 test_f3_disposable_daemon_cleans_up_when_start_fails
 test_f4_cleanup_never_deletes_inherited_run_base_dir
 test_f5_term_during_inflight_create_cleans_up
 test_f5_repeated_signals_during_cleanup_finish_cleanup
+test_f5_stalled_create_bounds_wait_and_reconciles
 test_f6_scenario_exiting_137_runs_next_scenario
 test_f8_failed_run_preserves_logs_and_prints_path
+test_f8_unusable_failed_logs_dir_still_removes_container_and_volume
+test_f14_daemon_stop_traps_and_readiness_timeout
 test_runner_rootfs_export_writes_verified_tar_and_cleans_up
 test_refuses_an_existing_container_name
 test_simultaneous_claims_have_one_winner
