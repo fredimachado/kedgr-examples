@@ -235,8 +235,10 @@ fresh server's signed bucket listing.
 Treat a backup as its payload and description file together. Pass complete
 before/after listings to `backup_added`, which requires exactly the requested
 new payload and its sidecar and prints the sidecar key. `backup_new_pair`
-requires exactly one new pair and prints `PAYLOAD<TAB>DESCRIPTION`. Both strip
-`.enc` and map `.tar.gz`, `.gz` or `.db` to `.json`; unknown suffixes fail.
+requires exactly one new pair and prints `PAYLOAD<TAB>DESCRIPTION`. State
+payloads end only in `.db`, which maps to `.json`. Application payloads end in
+`.tar.gz` or `.gz`, optionally followed by `.enc`; strip that optional suffix
+before mapping the archive suffix to `.json`. `.db.enc` and unknown suffixes fail.
 `sidecar_check` compares size, SHA-256, project and environment. For `backup`
 it also checks `run_id` and requires a 16-character lowercase hex `key_id`
 only when the payload ends in `.enc`. For `state`, it ignores `run_id`,

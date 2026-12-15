@@ -145,12 +145,17 @@ s3_get() {
 }
 
 _backup_sidecar() {
-  local key="${1%.enc}"
+  local key="$1"
+  # State snapshots end in .db; only application archives can carry .enc.
+  case "$key" in
+    *.db) printf '%s.json\n' "${key%.db}"; return ;;
+    *.tar.gz.enc|*.gz.enc) key="${key%.enc}" ;;
+    *.tar.gz|*.gz) ;;
+    *) die 'backup_added: unsupported payload suffix' ;;
+  esac
   case "$key" in
     *.tar.gz) printf '%s.json\n' "${key%.tar.gz}" ;;
     *.gz) printf '%s.json\n' "${key%.gz}" ;;
-    *.db) printf '%s.json\n' "${key%.db}" ;;
-    *) die 'backup_added: unsupported payload suffix' ;;
   esac
 }
 
