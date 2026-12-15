@@ -1,9 +1,17 @@
 #!/usr/bin/env bash
 # Host-side lifecycle: private Docker client config, untagged runner build,
-# atomic container claim, and verified single-ID cleanup.
+# atomic container claim, signal-safe cancellation, and verified single-ID cleanup.
 
 OUTER_HARNESS_DIR="${HARNESS_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 OUTER_REPO_ROOT="${REPO_ROOT:-$(cd "$OUTER_HARNESS_DIR/.." && pwd)}"
+
+# Clear inherited lifecycle state so an unrelated environment variable can never
+# be acted on by cleanup (F4).
+RUN_OWNED_DIR=""
+RUN_CID=""
+RUN_CREATE_PID=""
+RUN_ACTIVE_PID=""
+CHILD_CANCELLED=0
 
 host_path() {
   if command -v cygpath >/dev/null 2>&1; then
@@ -18,6 +26,14 @@ rand_hex() {
   od -An -tx1 -N"$bytes" /dev/urandom | tr -d ' \n'
 }
 
+validate_run_id() {
+  local id="${1:-}"
+  if [[ ! "$id" =~ ^kx-[a-z0-9][a-z0-9-]{0,60}$ ]]; then
+    printf 'harness: invalid HARNESS_RUN_ID: %q (must match ^kx-[a-z0-9][a-z0-9-]{0,60}$)\n' "$id" >&2
+    return 2
+  fi
+}
+
 outer_env() {
   local folder="$1"
   [[ -n "${DOCKER_HOST:-}" ]] || die "DOCKER_HOST must be set (docker contexts from user config are not read)"
@@ -27,6 +43,26 @@ outer_env() {
   DOCKER_CONFIG="$(host_path "$folder/docker-config")"
   export HOME="$folder/home"
   export MSYS_NO_PATHCONV=1
+}
+
+runner_image_record_before() {
+  local out_file="$1"
+  local ids
+  ids="$(complete_listing d images -aq --no-trunc)" || die "failed to list existing images before runner build"
+  printf '%s\n' "$ids" | grep -v '^$' | sort -u > "$out_file" || : > "$out_file"
+}
+
+runner_image_cleanup() {
+  local image_id="${1:-}" before_file="${2:-}"
+  [[ -n "$image_id" && -n "$before_file" && -f "$before_file" ]] || return 0
+  if grep -Fxq "$image_id" "$before_file"; then
+    return 0
+  fi
+  local err=""
+  if ! err="$(d rmi "$image_id" 2>&1)"; then
+    printf 'harness: kept runner image %s: %s\n' "$image_id" "$err" >&2
+  fi
+  return 0
 }
 
 runner_image() {
@@ -76,6 +112,7 @@ runner_rootfs_export() {
     # shellcheck disable=SC2329 # invoked by EXIT trap
     export_cleanup() {
       local st=$?
+      trap '' INT TERM
       trap - EXIT
       if [[ -s "$cidfile" ]]; then
         d rm --force --volumes "$(cat "$cidfile")" >/dev/null 2>&1 || st=1
@@ -95,13 +132,28 @@ runner_rootfs_export() {
   )
 }
 
+# shellcheck disable=SC2329 # invoked by INT/TERM traps inside scenario child
+_on_child_signal() {
+  CHILD_CANCELLED=1
+  # Never kill an in-flight docker create/run: let its outcome settle so cleanup
+  # sees the exact container ID or settled absence. Kill active post-create work.
+  if [[ -n "${RUN_ACTIVE_PID:-}" ]]; then
+    kill -TERM "$RUN_ACTIVE_PID" 2>/dev/null || true
+  fi
+}
+
 run_claim() {
   local image_id="$1"
   [[ -n "${RUN_ID:-}" ]] || die "run_claim: RUN_ID is unset"
+  validate_run_id "$RUN_ID" || exit 2
   [[ -n "${TOKEN:-}" ]] || die "run_claim: TOKEN is unset"
   [[ -n "${RUN_DIR:-}" ]] || die "run_claim: RUN_DIR is unset"
 
   mkdir -p "$RUN_DIR/logs"
+  CHILD_CANCELLED=0
+  RUN_CREATE_PID=""
+  RUN_ACTIVE_PID=""
+  trap '_on_child_signal' INT TERM
   trap 'run_cleanup $?' EXIT
 
   local -a mount_args=(
@@ -128,13 +180,50 @@ run_claim() {
     "$image_id" \
     dockerd \
       --bip=172.24.0.1/24 \
-      --default-address-pool base=172.25.0.0/16,size=24 >/dev/null
+      --default-address-pool base=172.25.0.0/16,size=24 >/dev/null &
+  RUN_CREATE_PID=$!
+
+  local create_rc=0
+  while true; do
+    set +e
+    wait "$RUN_CREATE_PID"
+    create_rc=$?
+    set -e
+    if ! kill -0 "$RUN_CREATE_PID" 2>/dev/null; then
+      break
+    fi
+  done
+  RUN_CREATE_PID=""
+
+  if [[ "$create_rc" -ne 0 ]]; then
+    exit "$create_rc"
+  fi
+  if [[ "$CHILD_CANCELLED" -ne 0 ]]; then
+    exit 143
+  fi
 
   RUN_CID="$(cat "$RUN_DIR/cid")"
 }
 
+_preserve_failed_logs() {
+  local cid="${1:-}"
+  [[ -n "${RUN_DIR:-}" && -d "$RUN_DIR/logs" ]] || return 0
+  if [[ -n "$cid" ]]; then
+    d logs "$cid" > "$RUN_DIR/logs/runner-dockerd.log" 2>&1 || true
+  fi
+  local base="${HARNESS_FAILED_LOGS_DIR:-${TMPDIR:-/tmp}}"
+  mkdir -p "$base"
+  local saved
+  saved="$(mktemp -d "$base/kx-failed-${RUN_ID:-run}.XXXXXX")" || return 0
+  chmod 700 "$saved"
+  cp -r "$RUN_DIR/logs/." "$saved/" 2>/dev/null || true
+  printf 'Failed run logs saved: %s\n' "$saved" >&2
+}
+
 run_cleanup() {
   local rc="${1:-$?}"
+  # Protect cleanup from repeated signals so container and volume removal finish.
+  trap '' INT TERM
   trap - EXIT
 
   local cid=""
@@ -155,6 +244,10 @@ run_cleanup() {
     printf '  enter:  docker exec -it %s bash\n' "$cid"
     printf '  remove: docker rm --force --volumes %s\n' "$cid"
     exit "$rc"
+  fi
+
+  if [[ "$rc" -ne 0 ]]; then
+    _preserve_failed_logs "$cid"
   fi
 
   if [[ -n "$cid" ]]; then
@@ -202,8 +295,9 @@ run_cleanup() {
     fi
   fi
 
-  if [[ -n "${RUN_BASE_DIR:-}" && -d "$RUN_BASE_DIR" ]]; then
-    rm -rf -- "$RUN_BASE_DIR"
+  # Remove only a directory explicitly created and owned by this invocation (F4).
+  if [[ -n "${RUN_OWNED_DIR:-}" && -d "$RUN_OWNED_DIR" ]]; then
+    rm -rf -- "$RUN_OWNED_DIR"
   fi
 
   exit "$rc"
@@ -218,16 +312,64 @@ run_exec() {
   d exec "${env_args[@]}" "$RUN_CID" "$@"
 }
 
+_wait_for_private_dockerd() {
+  local limit="${HARNESS_DOCKERD_TIMEOUT:-60}" i last_err=""
+  for ((i = 0; i < limit; i++)); do
+    if [[ "$CHILD_CANCELLED" -ne 0 ]]; then
+      exit 143
+    fi
+    if last_err="$(run_exec docker info 2>&1 >/dev/null)"; then
+      return 0
+    fi
+    sleep 1
+  done
+  printf 'harness: timed out waiting for private dockerd (%ss): %s\n' "$limit" "$last_err" >&2
+  d logs "$RUN_CID" 2>&1 | tail -n 30 >&2 || true
+  exit 1
+}
+
 run_one() {
   local image_id="$1" scenario="$2"
-  RUN_ID="${HARNESS_RUN_ID:-kx-$(rand_hex 4)}"
+  RUN_OWNED_DIR=""
+  RUN_CID=""
+  RUN_CREATE_PID=""
+  RUN_ACTIVE_PID=""
+  CHILD_CANCELLED=0
+
+  if [[ -n "${HARNESS_RUN_ID:-}" ]]; then
+    validate_run_id "$HARNESS_RUN_ID" || exit 2
+    RUN_ID="$HARNESS_RUN_ID"
+  else
+    RUN_ID="kx-$(rand_hex 4)"
+  fi
   TOKEN="$(rand_hex 16)"
-  RUN_BASE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kx-run.XXXXXX")"
-  RUN_DIR="$RUN_BASE_DIR/$RUN_ID"
+
+  # Keep ownership files directly inside a freshly created private directory (F1, F4).
+  RUN_OWNED_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kx-run.XXXXXX")"
+  chmod 700 "$RUN_OWNED_DIR"
+  RUN_DIR="$RUN_OWNED_DIR"
   mkdir -p "$RUN_DIR/logs"
 
   outer_env "$RUN_DIR"
   run_claim "$image_id"
-  wait_until "${HARNESS_DOCKERD_TIMEOUT:-60}" "private dockerd" run_exec docker info >/dev/null 2>&1
-  run_exec bash /src/harness/inner.sh "$scenario"
+  _wait_for_private_dockerd
+
+  run_exec bash /src/harness/inner.sh "$scenario" &
+  RUN_ACTIVE_PID=$!
+  local exec_rc=0
+  while true; do
+    set +e
+    wait "$RUN_ACTIVE_PID"
+    exec_rc=$?
+    set -e
+    if ! kill -0 "$RUN_ACTIVE_PID" 2>/dev/null; then
+      break
+    fi
+  done
+  RUN_ACTIVE_PID=""
+
+  if [[ "$CHILD_CANCELLED" -ne 0 ]]; then
+    exit 143
+  fi
+  return "$exec_rc"
 }

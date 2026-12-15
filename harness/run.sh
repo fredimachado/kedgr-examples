@@ -53,9 +53,12 @@ done
 
 [[ "${#SCENARIOS[@]}" -gt 0 ]] || usage
 
-if [[ -n "${HARNESS_RUN_ID:-}" && "${#SCENARIOS[@]}" -gt 1 ]]; then
-  echo "harness: HARNESS_RUN_ID cannot be used with more than one scenario" >&2
-  exit 2
+if [[ -n "${HARNESS_RUN_ID:-}" ]]; then
+  validate_run_id "$HARNESS_RUN_ID" || exit 2
+  if [[ "${#SCENARIOS[@]}" -gt 1 ]]; then
+    echo "harness: HARNESS_RUN_ID cannot be used with more than one scenario" >&2
+    exit 2
+  fi
 fi
 
 if [[ -n "$HARNESS_BUNDLE_DIR" ]]; then
@@ -64,29 +67,41 @@ if [[ -n "$HARNESS_BUNDLE_DIR" ]]; then
 fi
 
 BUILD_TMP="$(mktemp -d "${TMPDIR:-/tmp}/kx-build.XXXXXX")"
+BEFORE_IMAGES_FILE="$BUILD_TMP/images-before.txt"
+IMAGE_ID=""
 CURRENT_CHILD=""
 INTERRUPTED=0
 INTERRUPT_RC=0
 
 # shellcheck disable=SC2329 # invoked by EXIT trap
 run_sh_exit() {
+  local st=$?
+  trap '' INT TERM
+  trap - EXIT
+  if [[ -n "$IMAGE_ID" && -f "$BEFORE_IMAGES_FILE" ]]; then
+    runner_image_cleanup "$IMAGE_ID" "$BEFORE_IMAGES_FILE"
+  fi
   rm -rf -- "$BUILD_TMP"
+  exit "$st"
 }
 trap run_sh_exit EXIT
 
 # shellcheck disable=SC2329 # invoked by INT/TERM traps
 on_signal() {
   local code="$1"
-  INTERRUPTED=1
-  INTERRUPT_RC="$code"
-  if [[ -n "$CURRENT_CHILD" ]]; then
-    kill -TERM "$CURRENT_CHILD" 2>/dev/null || true
+  if [[ "$INTERRUPTED" -eq 0 ]]; then
+    INTERRUPTED=1
+    INTERRUPT_RC="$code"
+    if [[ -n "$CURRENT_CHILD" ]]; then
+      kill -TERM "$CURRENT_CHILD" 2>/dev/null || true
+    fi
   fi
 }
 trap 'on_signal 130' INT
 trap 'on_signal 143' TERM
 
 outer_env "$BUILD_TMP"
+runner_image_record_before "$BEFORE_IMAGES_FILE"
 IMAGE_ID="$(runner_image "$HARNESS_BUNDLE_DIR")"
 
 overall=0
@@ -101,21 +116,21 @@ for scenario in "${SCENARIOS[@]}"; do
   CURRENT_CHILD=$!
 
   rc=0
-  set +e
-  wait "$CURRENT_CHILD"
-  rc=$?
-  if [[ "$INTERRUPTED" -ne 0 ]]; then
-    # Wait for the child's EXIT trap cleanup to finish before exiting.
-    wait "$CURRENT_CHILD" 2>/dev/null || true
-  fi
-  set -e
+  # Wait until the child has truly exited, even if repeated signals interrupt wait (F5).
+  while true; do
+    set +e
+    wait "$CURRENT_CHILD"
+    rc=$?
+    set -e
+    if ! kill -0 "$CURRENT_CHILD" 2>/dev/null; then
+      break
+    fi
+  done
   CURRENT_CHILD=""
 
+  # Stop the loop only on the parent's recorded interruption, not on a child exit >= 128 (F6).
   if [[ "$INTERRUPTED" -ne 0 ]]; then
     exit "$INTERRUPT_RC"
-  fi
-  if [[ "$rc" -ge 128 ]]; then
-    exit "$rc"
   fi
 
   if [[ "$rc" -eq 0 ]]; then

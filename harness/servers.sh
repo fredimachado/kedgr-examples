@@ -64,6 +64,37 @@ _server_systemd_ready() {
   [[ "$st" == "running" || "$st" == "degraded" ]]
 }
 
+_server_capture_diag() {
+  local name="$1" reason="$2"
+  local diag_file="/logs/server-${name}-diag.log"
+  {
+    printf '=== server %s readiness timeout: %s ===\n' "$name" "$reason"
+    printf '--- systemctl is-system-running ---\n'
+    d exec "$name" systemctl is-system-running 2>&1 || true
+    printf '--- systemctl --failed ---\n'
+    d exec "$name" systemctl --failed --no-legend --plain 2>&1 || true
+    printf '--- journalctl -u docker ---\n'
+    d exec "$name" journalctl -u docker --no-pager -n 40 2>&1 || true
+    printf '--- journalctl -u ssh ---\n'
+    d exec "$name" journalctl -u ssh --no-pager -n 40 2>&1 || true
+  } > "$diag_file" 2>&1 || true
+  cat "$diag_file" >&2 || true
+}
+
+_server_wait() {
+  local name="$1" limit="$2" what="$3"
+  shift 3
+  local i
+  for ((i = 0; i < limit; i++)); do
+    if "$@" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  _server_capture_diag "$name" "$what"
+  die "timed out waiting for $what"
+}
+
 server_start() {
   local name="$1"
   _servers_ensure_network
@@ -86,8 +117,8 @@ server_start() {
     -v "${name}-containerd:/var/lib/containerd" \
     "$HARNESS_SERVER_IMAGE" >/dev/null
 
-  wait_until 90 "systemd on $name" _server_systemd_ready "$name"
-  wait_until 60 "dockerd on $name" d exec "$name" docker info >/dev/null 2>&1
+  _server_wait "$name" 90 "systemd on $name" _server_systemd_ready "$name"
+  _server_wait "$name" 60 "dockerd on $name" d exec "$name" docker info
 
   local pub
   pub="$(cat "$HARNESS_HOME/.ssh/id_ed25519.pub")"
@@ -106,7 +137,7 @@ server_start() {
   [[ -n "$ip" ]] || die "server_start: no IP address for $name"
   ssh_config_add "$name" "$ip"
 
-  wait_until 30 "sshd on $name" ssh -o BatchMode=yes -o ConnectTimeout=3 "$name" true
+  _server_wait "$name" 30 "sshd on $name" ssh -o BatchMode=yes -o ConnectTimeout=3 "$name" true
 }
 
 servers_up() {
