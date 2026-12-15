@@ -418,17 +418,18 @@ _preserve_failed_logs() {
 # Invoked by the child's EXIT trap (run_cleanup) and reconciled by the parent
 # run.sh after the child ends for any reason (exit, signal, or SIGKILL) so
 # cleanup can never be lost to a KILL (council-a F1/F2, council-b F1/F2).
+# Returns 0 when cleanup (and requested log capture) succeeded, 1 otherwise.
 run_cleanup_run() {
-  local run_id="${1:-}" token="${2:-}" run_dir="${3:-}" rc="${4:-0}" unsettled="${5:-0}" is_parent="${6:-0}"
+  local run_id="${1:-}" token="${2:-}" run_dir="${3:-}" need_logs="${4:-0}" unsettled="${5:-0}" is_parent="${6:-0}"
   local orig_opts="$-"
   set +e
 
   if [[ "$is_parent" -eq 1 && -n "$run_dir" && -f "$run_dir/cleanup-verified" ]]; then
     [[ "$orig_opts" == *e* ]] && set -e
-    return "$rc"
+    return 0
   fi
 
-  local cid="" ownership_ok=0 cleanup_err=0
+  local cid="" ownership_ok=0 cleanup_err=0 diag_err=0
   if [[ -n "$run_dir" && -s "$run_dir/cid" ]]; then
     cid="$(cat "$run_dir/cid")"
     ownership_ok=1
@@ -441,7 +442,6 @@ run_cleanup_run() {
     else
       printf 'cleanup: failed to list containers for %s (token %s)\n' "$run_id" "$token" >&2
       cleanup_err=1
-      rc=1
     fi
   else
     cleanup_err=1
@@ -452,7 +452,6 @@ run_cleanup_run() {
       "${run_id:-unknown}" "${token:-unknown}" >&2
     ownership_ok=0
     cleanup_err=1
-    rc=1
   fi
 
   if [[ "${HARNESS_KEEP:-0}" -eq 1 && -n "$cid" ]]; then
@@ -462,7 +461,7 @@ run_cleanup_run() {
       printf '  remove: docker rm --force --volumes %s\n' "$cid"
     fi
     [[ "$orig_opts" == *e* ]] && set -e
-    return "$rc"
+    return 0
   fi
 
   local cid_exists=0
@@ -477,13 +476,12 @@ run_cleanup_run() {
         "${run_id:-unknown}" "${token:-unknown}" >&2
       cid_exists=1
       cleanup_err=1
-      rc=1
     fi
   fi
 
-  if [[ "$rc" -ne 0 && ( -z "$run_dir" || ! -f "$run_dir/logs-preserved" ) ]]; then
+  if [[ "$need_logs" -ne 0 && ( -z "$run_dir" || ! -f "$run_dir/logs-preserved" ) ]]; then
     if [[ "$cid_exists" -eq 1 || ( -n "$run_dir" && -d "$run_dir/logs" && "$is_parent" -eq 0 ) ]]; then
-      RUN_ID="$run_id" RUN_DIR="$run_dir" _preserve_failed_logs "$cid" || rc=1
+      RUN_ID="$run_id" RUN_DIR="$run_dir" _preserve_failed_logs "$cid" || diag_err=1
       if [[ -n "$run_dir" && -d "$run_dir" ]]; then
         : > "$run_dir/logs-preserved" 2>/dev/null || true
       fi
@@ -496,31 +494,26 @@ run_cleanup_run() {
       --format '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}{{"\n"}}{{end}}{{end}}' "$cid")"; then
       echo "cleanup: failed to read mounts for $cid" >&2
       cleanup_err=1
-      rc=1
       vols=""
     fi
 
     if ! _d_timeout "$HARNESS_RM_TIMEOUT" rm --force --volumes "$cid" >/dev/null; then
       echo "cleanup: failed to remove container $cid" >&2
       cleanup_err=1
-      rc=1
     fi
 
     if _d_timeout "$HARNESS_PROBE_TIMEOUT" inspect "$cid" >/dev/null 2>&1; then
       echo "cleanup: container still exists after removal: $cid" >&2
       cleanup_err=1
-      rc=1
     fi
 
     local ps_all=""
     if ! ps_all="$(complete_listing _d_timeout "$HARNESS_PROBE_TIMEOUT" ps -aq --no-trunc)"; then
       echo "cleanup: failed to verify container removal for $cid" >&2
       cleanup_err=1
-      rc=1
     elif printf '%s\n' "$ps_all" | grep -Fxq "$cid"; then
       echo "cleanup: container still listed after removal: $cid" >&2
       cleanup_err=1
-      rc=1
     fi
 
     if [[ -n "$vols" ]]; then
@@ -528,7 +521,6 @@ run_cleanup_run() {
       if ! vol_all="$(complete_listing _d_timeout "$HARNESS_PROBE_TIMEOUT" volume ls -q)"; then
         echo "cleanup: failed to verify volume removal for $cid" >&2
         cleanup_err=1
-        rc=1
       else
         local v
         while IFS= read -r v; do
@@ -536,7 +528,6 @@ run_cleanup_run() {
           if printf '%s\n' "$vol_all" | grep -Fxq "$v"; then
             echo "cleanup: volume still exists after removal: $v" >&2
             cleanup_err=1
-            rc=1
           fi
         done <<< "$vols"
       fi
@@ -547,8 +538,12 @@ run_cleanup_run() {
     : > "$run_dir/cleanup-verified" 2>/dev/null || true
   fi
 
+  local ret=0
+  if [[ "$cleanup_err" -ne 0 || "$diag_err" -ne 0 ]]; then
+    ret=1
+  fi
   [[ "$orig_opts" == *e* ]] && set -e
-  return "$rc"
+  return "$ret"
 }
 
 run_cleanup() {
@@ -559,8 +554,11 @@ run_cleanup() {
   trap '' INT TERM
   trap - EXIT
 
-  run_cleanup_run "${RUN_ID:-}" "${TOKEN:-}" "${RUN_DIR:-}" "$rc" "${RUN_CREATE_UNSETTLED:-0}" 0
-  rc=$?
+  local need_logs=0
+  [[ "$rc" -ne 0 ]] && need_logs=1
+  if ! run_cleanup_run "${RUN_ID:-}" "${TOKEN:-}" "${RUN_DIR:-}" "$need_logs" "${RUN_CREATE_UNSETTLED:-0}" 0; then
+    [[ "$rc" -eq 0 ]] && rc=1
+  fi
 
   # Remove only a directory explicitly created and owned by this invocation (F4).
   if [[ -n "${RUN_OWNED_DIR:-}" && -d "$RUN_OWNED_DIR" ]]; then

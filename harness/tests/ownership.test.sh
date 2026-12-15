@@ -2177,7 +2177,7 @@ EOF
     printf '%s\n' "$vol_all" | grep -Fxq "$v" && leftover="$leftover $v"
   done <<< "$vols"
 
-  expect_code "term_to_run_sh: exits non-zero" 1 "$((rc != 0 ? 1 : 0))" "rc=$rc"
+  expect_code "term_to_run_sh: exits 143" 143 "$rc" "rc=$rc"
   expect_eq "term_to_run_sh: container cleaned up before exit" "" "$remaining"
   expect_eq "term_to_run_sh: volumes cleaned up before exit" "" "$leftover"
   expect_eq "term_to_run_sh: no second scenario ran" "" "$(complete_listing docker ps -aq)"
@@ -2231,7 +2231,7 @@ EOF
     printf '%s\n' "$vol_all" | grep -Fxq "$v" && leftover="$leftover $v"
   done <<< "$vols"
 
-  expect_code "int_stops_loop: exits non-zero" 1 "$((rc != 0 ? 1 : 0))" "rc=$rc"
+  expect_code "int_stops_loop: exits 130" 130 "$rc" "rc=$rc"
   expect_eq "int_stops_loop: container cleaned up before exit" "" "$remaining"
   expect_eq "int_stops_loop: volumes cleaned up before exit" "" "$leftover"
   expect_not_contains "int_stops_loop: second scenario never started" "$(cat "$TEST_DAEMON_DIR/tmp/int.out")" "should-not-run"

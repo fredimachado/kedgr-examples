@@ -85,7 +85,9 @@ run_sh_exit() {
   trap '' INT TERM
   trap - EXIT
   if [[ -n "${ACTIVE_RUN_DIR:-}" ]]; then
-    run_cleanup_run "$ACTIVE_RUN_ID" "$ACTIVE_TOKEN" "$ACTIVE_RUN_DIR" "$st" 0 1 || st=1
+    local need_logs=0
+    [[ "$st" -ne 0 ]] && need_logs=1
+    run_cleanup_run "$ACTIVE_RUN_ID" "$ACTIVE_TOKEN" "$ACTIVE_RUN_DIR" "$need_logs" 0 1 || st=1
     if [[ "$HARNESS_KEEP" -eq 0 && -d "$ACTIVE_RUN_DIR" ]]; then
       rm -rf -- "$ACTIVE_RUN_DIR"
     fi
@@ -183,7 +185,9 @@ for scenario in "${SCENARIOS[@]}"; do
         wait "$CURRENT_CHILD" 2>/dev/null || true
         child_killed=1
         rc=1
-        INTERRUPT_RC=1
+        if [[ "$INTERRUPT_RC" -eq 0 ]]; then
+          INTERRUPT_RC=1
+        fi
         break
       fi
       sleep 0.1
@@ -193,20 +197,13 @@ for scenario in "${SCENARIOS[@]}"; do
 
   # Parent always reconciles container/volume cleanup after the child ends
   # (exit, signal, or SIGKILL), idempotently if the child already finished it.
-  cleanup_rc="$rc"
-  if [[ "$INTERRUPTED" -ne 0 && "$cleanup_rc" -eq 0 ]]; then
-    cleanup_rc="$INTERRUPT_RC"
+  need_logs=0
+  if [[ "$rc" -ne 0 || "$INTERRUPTED" -ne 0 || "$child_killed" -ne 0 ]]; then
+    need_logs=1
   fi
-  reconcile_rc=0
-  set +e
-  run_cleanup_run "$SCEN_RUN_ID" "$SCEN_TOKEN" "$SCEN_RUN_DIR" "$cleanup_rc" 0 1
-  reconcile_rc=$?
-  set -e
-  if [[ "$reconcile_rc" -ne 0 && "$rc" -eq 0 ]]; then
-    rc="$reconcile_rc"
-  fi
-  if [[ "$reconcile_rc" -ne 0 && "$INTERRUPTED" -ne 0 ]]; then
-    INTERRUPT_RC=1
+  if ! run_cleanup_run "$SCEN_RUN_ID" "$SCEN_TOKEN" "$SCEN_RUN_DIR" "$need_logs" 0 1; then
+    [[ "$rc" -eq 0 ]] && rc=1
+    [[ "$INTERRUPTED" -ne 0 ]] && INTERRUPT_RC=1
   fi
   if [[ "$HARNESS_KEEP" -eq 0 && -d "$SCEN_RUN_DIR" ]]; then
     rm -rf -- "$SCEN_RUN_DIR"
