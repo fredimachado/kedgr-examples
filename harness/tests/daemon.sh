@@ -15,7 +15,7 @@ TEST_DAEMON_CALLER_HOST=""
 TEST_DAEMON_CALLER_CFG=""
 TEST_DAEMON_CALLER_ID=""
 TEST_DAEMON_IMG_ID=""
-TEST_DAEMON_BEFORE_IMGS=""
+TEST_DAEMON_BUILD_TOKEN=""
 
 test_daemon_supported() {
   [[ "$(uname -s)" == "Linux" ]] || return 1
@@ -34,6 +34,9 @@ test_env_init() {
 
 test_daemon_stop() {
   local rc=0
+  local prev_int prev_term
+  prev_int="$(trap -p INT)"
+  prev_term="$(trap -p TERM)"
   trap '' INT TERM
 
   local cid=""
@@ -44,7 +47,8 @@ test_daemon_stop() {
   elif [[ -n "${TEST_DAEMON_NAME:-}" && -n "${TEST_DAEMON_TOKEN:-}" && -n "${TEST_DAEMON_CALLER_HOST:-}" ]]; then
     local found=""
     if found="$(complete_listing env DOCKER_HOST="$TEST_DAEMON_CALLER_HOST" DOCKER_CONFIG="$TEST_DAEMON_CALLER_CFG" \
-      docker ps -aq --no-trunc --filter "name=^/${TEST_DAEMON_NAME}\$" --filter "label=kedgr-examples.harness.testd.token=${TEST_DAEMON_TOKEN}")"; then
+      timeout -k 2 "$HARNESS_PROBE_TIMEOUT" docker ps -aq --no-trunc \
+      --filter "name=^/${TEST_DAEMON_NAME}\$" --filter "label=kedgr-examples.harness.testd.token=${TEST_DAEMON_TOKEN}")"; then
       cid="$found"
     else
       echo "test_daemon_stop: failed to list containers for $TEST_DAEMON_NAME" >&2
@@ -55,21 +59,22 @@ test_daemon_stop() {
   if [[ -n "$cid" && -n "${TEST_DAEMON_CALLER_HOST:-}" ]]; then
     local vols=""
     if ! vols="$(complete_listing env DOCKER_HOST="$TEST_DAEMON_CALLER_HOST" DOCKER_CONFIG="$TEST_DAEMON_CALLER_CFG" \
-      docker inspect --format '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}{{"\n"}}{{end}}{{end}}' "$cid")"; then
+      timeout -k 2 "$HARNESS_PROBE_TIMEOUT" docker inspect \
+      --format '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}{{"\n"}}{{end}}{{end}}' "$cid")"; then
       echo "test_daemon_stop: failed to inspect mounts for $cid" >&2
       rc=1
       vols=""
     fi
 
     if ! env DOCKER_HOST="$TEST_DAEMON_CALLER_HOST" DOCKER_CONFIG="$TEST_DAEMON_CALLER_CFG" \
-      docker rm --force --volumes "$cid" >/dev/null; then
+      timeout -k 2 "$HARNESS_RM_TIMEOUT" docker rm --force --volumes "$cid" >/dev/null; then
       echo "test_daemon_stop: failed to remove container $cid" >&2
       rc=1
     fi
 
     local ps_all=""
     if ! ps_all="$(complete_listing env DOCKER_HOST="$TEST_DAEMON_CALLER_HOST" DOCKER_CONFIG="$TEST_DAEMON_CALLER_CFG" \
-      docker ps -aq --no-trunc)"; then
+      timeout -k 2 "$HARNESS_PROBE_TIMEOUT" docker ps -aq --no-trunc)"; then
       echo "test_daemon_stop: failed to verify container removal for $cid" >&2
       rc=1
     elif printf '%s\n' "$ps_all" | grep -Fxq "$cid"; then
@@ -80,7 +85,7 @@ test_daemon_stop() {
     if [[ -n "$vols" ]]; then
       local vol_all=""
       if ! vol_all="$(complete_listing env DOCKER_HOST="$TEST_DAEMON_CALLER_HOST" DOCKER_CONFIG="$TEST_DAEMON_CALLER_CFG" \
-        docker volume ls -q)"; then
+        timeout -k 2 "$HARNESS_PROBE_TIMEOUT" docker volume ls -q)"; then
         echo "test_daemon_stop: failed to verify volume removal for $cid" >&2
         rc=1
       else
@@ -96,12 +101,14 @@ test_daemon_stop() {
     fi
   fi
 
-  # Remove disposable daemon's runner image only if created by test_daemon_start (O1).
-  if [[ -n "${TEST_DAEMON_IMG_ID:-}" && -n "${TEST_DAEMON_BEFORE_IMGS:-}" && -f "$TEST_DAEMON_BEFORE_IMGS" && -n "${TEST_DAEMON_CALLER_HOST:-}" ]]; then
-    DOCKER_HOST="$TEST_DAEMON_CALLER_HOST" \
-    DOCKER_CONFIG="$TEST_DAEMON_CALLER_CFG" \
-    DOCKER_CONTEXT="" \
-      runner_image_cleanup "$TEST_DAEMON_IMG_ID" "$TEST_DAEMON_BEFORE_IMGS"
+  # Remove disposable daemon's labeled runner image (verified by build token, --no-prune).
+  if [[ -n "${TEST_DAEMON_IMG_ID:-}" && -n "${TEST_DAEMON_BUILD_TOKEN:-}" && -n "${TEST_DAEMON_CALLER_HOST:-}" ]]; then
+    if ! DOCKER_HOST="$TEST_DAEMON_CALLER_HOST" \
+      DOCKER_CONFIG="$TEST_DAEMON_CALLER_CFG" \
+      DOCKER_CONTEXT="" \
+      runner_image_cleanup "$TEST_DAEMON_IMG_ID" "$TEST_DAEMON_BUILD_TOKEN"; then
+      rc=1
+    fi
   fi
 
   if [[ -n "${TEST_DAEMON_DIR:-}" && -d "$TEST_DAEMON_DIR" ]]; then
@@ -116,7 +123,19 @@ test_daemon_stop() {
   TEST_DAEMON_HOST=""
   TEST_DAEMON_ID=""
   TEST_DAEMON_IMG_ID=""
-  TEST_DAEMON_BEFORE_IMGS=""
+  TEST_DAEMON_BUILD_TOKEN=""
+
+  # Restore caller's INT/TERM handlers (F14).
+  if [[ -n "$prev_int" ]]; then
+    eval "$prev_int"
+  else
+    trap - INT
+  fi
+  if [[ -n "$prev_term" ]]; then
+    eval "$prev_term"
+  else
+    trap - TERM
+  fi
   return "$rc"
 }
 
@@ -136,7 +155,7 @@ test_daemon_start() {
   TEST_DAEMON_HOST=""
   TEST_DAEMON_ID=""
   TEST_DAEMON_IMG_ID=""
-  TEST_DAEMON_BEFORE_IMGS=""
+  TEST_DAEMON_BUILD_TOKEN=""
 
   TEST_DAEMON_CALLER_HOST="$DOCKER_HOST"
   TEST_DAEMON_DIR="$(mktemp -d /var/tmp/kx-testd.XXXXXX)"
@@ -147,25 +166,27 @@ test_daemon_start() {
 
   TEST_DAEMON_CALLER_ID="$(
     DOCKER_HOST="$TEST_DAEMON_CALLER_HOST" DOCKER_CONFIG="$TEST_DAEMON_CALLER_CFG" \
-      docker info --format '{{.ID}}'
+      timeout -k 2 "$HARNESS_PROBE_TIMEOUT" docker info --format '{{.ID}}'
   )" || { test_daemon_stop || true; die "test_daemon_start: failed to query caller daemon ID"; }
 
-  TEST_DAEMON_BEFORE_IMGS="$TEST_DAEMON_DIR/caller-images-before.txt"
-  (
-    outer_env "$TEST_DAEMON_DIR/caller"
-    runner_image_record_before "$TEST_DAEMON_BEFORE_IMGS"
-  ) || { test_daemon_stop || true; die "test_daemon_start: failed to record caller images"; }
-
+  TEST_DAEMON_BUILD_TOKEN="$(rand_hex 16)"
   local img_id
   img_id="$(
+    set -euo pipefail
     outer_env "$TEST_DAEMON_DIR/caller"
     if [[ -n "${HARNESS_TEST_ROOTFS:-}" ]]; then
-      mkdir -p "$TEST_DAEMON_DIR/rootfs-bundle/runner"
-      cp -- "$HARNESS_TEST_ROOTFS" "$TEST_DAEMON_DIR/rootfs-bundle/runner/rootfs.tar"
-      (cd "$TEST_DAEMON_DIR/rootfs-bundle/runner" && sha256sum rootfs.tar | sed 's/ \*/  /' > rootfs.sha256)
-      runner_image "$TEST_DAEMON_DIR/rootfs-bundle"
+      local rfs_parent
+      rfs_parent="$(cd "$(dirname "$HARNESS_TEST_ROOTFS")" && pwd)"
+      if [[ "$(basename "$rfs_parent")" == "runner" && "$(basename "$HARNESS_TEST_ROOTFS")" == "rootfs.tar" && -f "$rfs_parent/rootfs.sha256" ]]; then
+        runner_image "$(cd "$rfs_parent/.." && pwd)" "$TEST_DAEMON_BUILD_TOKEN"
+      else
+        mkdir -p "$TEST_DAEMON_DIR/rootfs-bundle/runner"
+        cp -- "$HARNESS_TEST_ROOTFS" "$TEST_DAEMON_DIR/rootfs-bundle/runner/rootfs.tar"
+        (cd "$TEST_DAEMON_DIR/rootfs-bundle/runner" && sha256sum rootfs.tar | sed 's/ \*/  /' > rootfs.sha256)
+        runner_image "$TEST_DAEMON_DIR/rootfs-bundle" "$TEST_DAEMON_BUILD_TOKEN"
+      fi
     else
-      runner_image
+      runner_image "" "$TEST_DAEMON_BUILD_TOKEN"
     fi
   )" || { test_daemon_stop || true; die "test_daemon_start: failed to build runner image on caller daemon"; }
   TEST_DAEMON_IMG_ID="$img_id"
@@ -215,7 +236,7 @@ test_daemon_start() {
   # Cleanup state (TEST_DAEMON_CIDFILE, TEST_DAEMON_NAME, TEST_DAEMON_TOKEN) is armed
   # before docker run so a failure after container creation still cleans up (F3).
   if ! env DOCKER_HOST="$TEST_DAEMON_CALLER_HOST" DOCKER_CONFIG="$TEST_DAEMON_CALLER_CFG" \
-    docker run -d \
+    timeout -k 2 "$HARNESS_CREATE_TIMEOUT" docker run -d \
       --name "$TEST_DAEMON_NAME" \
       --cidfile "$TEST_DAEMON_CIDFILE" \
       --label "kedgr-examples.harness.testd.token=$TEST_DAEMON_TOKEN" \
@@ -238,11 +259,15 @@ test_daemon_start() {
   local sock="$TEST_DAEMON_DIR/sock/docker.sock"
   TEST_DAEMON_HOST="unix://$sock"
 
-  if ! wait_until 60 "disposable daemon socket" \
+  # Use wait_until_ok (returns failure instead of calling die) so diagnostics and
+  # cleanup actually run on readiness timeout (F14).
+  if ! wait_until_ok "${TEST_DAEMON_READY_TIMEOUT:-60}" \
     env DOCKER_HOST="$TEST_DAEMON_HOST" DOCKER_CONFIG="$TEST_DAEMON_CALLER_CFG" \
-      docker info >/dev/null 2>&1; then
+      timeout -k 2 "$HARNESS_PROBE_TIMEOUT" docker info >/dev/null 2>&1; then
+    printf 'test_daemon_start: timed out waiting for disposable daemon socket (%ss)\n' \
+      "${TEST_DAEMON_READY_TIMEOUT:-60}" >&2
     env DOCKER_HOST="$TEST_DAEMON_CALLER_HOST" DOCKER_CONFIG="$TEST_DAEMON_CALLER_CFG" \
-      docker logs "$TEST_DAEMON_CID" 2>&1 | tail -n 30 >&2 || true
+      timeout -k 2 "$HARNESS_PROBE_TIMEOUT" docker logs "$TEST_DAEMON_CID" 2>&1 | tail -n 30 >&2 || true
     test_daemon_stop || true
     die "test_daemon_start: disposable daemon did not become ready"
   fi
@@ -251,11 +276,12 @@ test_daemon_start() {
   local inner_id
   TEST_DAEMON_ID="$(
     env DOCKER_HOST="$TEST_DAEMON_HOST" DOCKER_CONFIG="$TEST_DAEMON_CALLER_CFG" \
-      docker info --format '{{.ID}}'
+      timeout -k 2 "$HARNESS_PROBE_TIMEOUT" docker info --format '{{.ID}}'
   )"
   inner_id="$(
     env DOCKER_HOST="$TEST_DAEMON_CALLER_HOST" DOCKER_CONFIG="$TEST_DAEMON_CALLER_CFG" \
-      docker exec "$TEST_DAEMON_CID" docker -H unix:///var/run/dind/docker.sock info --format '{{.ID}}'
+      timeout -k 2 "$HARNESS_PROBE_TIMEOUT" docker exec "$TEST_DAEMON_CID" \
+        docker -H unix:///var/run/dind/docker.sock info --format '{{.ID}}'
   )"
   if [[ -z "$TEST_DAEMON_ID" || "$TEST_DAEMON_ID" == "$TEST_DAEMON_CALLER_ID" || "$TEST_DAEMON_ID" != "$inner_id" ]]; then
     test_daemon_stop || true
