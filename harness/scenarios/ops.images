@@ -1,0 +1,5 @@
+# Images for the ops scenario.
+build ops/alerts fredimachado/ops-alerts:v1.0.1 VERSION=v1.0.1
+# Exact S3 pull line from harness/fixture.images (H3).
+pull versity/versitygw:v1.12.0@sha256:6c597c8e9f7aa4ea25ebc1c414349949d1b385a08eac84705e1ec2a876bb8158 versity/versitygw:v1.12.0
+pull otel/opentelemetry-collector:0.167.0@sha256:5aa3a4501ec3748a48ec7bc1558ce8803d8250f3f859cd8fbc789f3f771dac83 otel/opentelemetry-collector:0.167.0

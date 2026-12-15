@@ -1,0 +1,16 @@
+services:
+  alerts:
+    image: ghcr.io/fredimachado/ops-alerts:${ALERTS_VERSION}
+    restart: unless-stopped
+    ports:
+      - "${OPS_ADDRESS}:8090:8090"
+    environment:
+      PORT: "8090"
+      HOOK_TOKEN: ${HOOK_TOKEN}
+    networks:
+      - ops
+
+networks:
+  ops:
+    external: true
+    name: ${KEDGR_NETWORK}
