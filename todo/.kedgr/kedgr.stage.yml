@@ -1,0 +1,61 @@
+servers:
+  stage1:
+    ssh: ops@10.0.0.7
+    address: 10.0.0.7
+
+apps:
+  api:
+    hooks:
+      pre_deploy:
+        - backup: main-db
+
+destinations:
+  ops:
+    type: s3
+    endpoint: https://10.0.0.8:9000
+    region: us-east-1
+    bucket: todo-backups
+    access_key_secret: S3_ACCESS_KEY
+    secret_key_secret: S3_SECRET_KEY
+
+backups:
+  main-db:
+    app: postgres
+    service: postgres
+    command: ["sh", "-c", "pg_dump -Fc --no-acl --no-owner -U \"$POSTGRES_USER\" \"$POSTGRES_DB\""]
+    schedule: "0 1 * * *"
+    destination: ops
+    encrypt: true
+    retention: { keep: 14 }
+  db-dumps:
+    app: postgres
+    volume: db-dumps
+    before: dump-db
+    schedule: "30 1 * * 0"
+    destination: ops
+    retention: { keep: 4 }
+
+state_backup:
+  destination: ops
+  keep: 14
+
+probes:
+  api-health:
+    service: { app: api, role: web, port: 8080, path: /health }
+  ops-s3:
+    tcp: 10.0.0.8:9000
+  ops-alerts:
+    http: http://10.0.0.8:8090/health
+    expect_status: [200]
+
+alerts:
+  deploys: all
+  webhook:
+    url_secret: ALERT_WEBHOOK_URL
+    headers_secret: ALERT_WEBHOOK_HEADERS
+
+peers:
+  ops: http://10.0.0.8:7710
+
+telemetry:
+  otlp_endpoint: http://10.0.0.8:4318

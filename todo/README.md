@@ -6,7 +6,7 @@ A small todo list you can run on your machine and deploy with
 describes: one project with three Kedgr apps. Dev and prod can share one
 agent; each environment has its own overlay network (`todo-dev`, `todo-prod`).
 
-This walkthrough uses [Kedgr v2.0.0](https://github.com/fredimachado/kedgr/releases/tag/v2.0.0).
+This walkthrough uses [Kedgr v3.0.0](https://github.com/fredimachado/kedgr/releases/tag/v3.0.0).
 Kedgr was called Berthy up to v1.0.1. To move a machine or a server that
 uses Berthy, follow the notes of that release.
 
@@ -19,7 +19,7 @@ uses Berthy, follow the notes of that release.
 ```
 todo/
   api/                Go module: the API, its migrations, tests and Dockerfile
-  .kedgr/             the Kedgr manifests: kedgr.yml, kedgr.dev.yml, kedgr.prod.yml, deploy/*.yml
+  .kedgr/             kedgr.yml, kedgr.dev.yml, kedgr.prod.yml, kedgr.stage.yml, deploy/*.yml
   compose.dev.yml     run everything on your machine with Docker Compose
 ```
 
@@ -271,6 +271,200 @@ The prod overlay leaves out what needs services of your own: backups to
 S3-compatible storage, Cloudflare ingress, probes, Telegram alerts and
 telemetry. `.kedgr/kedgr.prod.yml` says which blocks and where to find them.
 The guide's steps 7 to 10 add them.
+
+## A stage environment with backups, alerts and telemetry
+
+The [stage overlay](.kedgr/kedgr.stage.yml) puts todo on `stage1` at
+`10.0.0.7` and uses the separate [ops example](../ops/README.md) on `ops1`
+at `10.0.0.8`. It adds encrypted Postgres command backups, an unencrypted
+dump-volume backup, SQLite agent state snapshots with sealed secret values,
+probes, webhook alerts,
+peer monitoring and OTLP export. The API's pre-deploy backup runs before its
+migrations; the base post-deploy warm-cache hook stays in place.
+
+Setup saves an admin token; restores require it. Start at the repository root
+with Kedgr v3.0.0, `jq`, SSH access to both servers, and the shared `S3_KEY`,
+`S3_SECRET` and `HOOK_TOKEN` values from the ops walkthrough available in your
+shell. Load saved values from your password manager rather than typing them
+into shell history. The commands below use shell builtins and stdin to pass
+secrets; curl reads its credentials from stdin too.
+
+1. **Deploy ops first and trust its CA.** Complete the ops walkthrough before
+   setting up todo stage. Replace the two private addresses throughout
+   `.kedgr/kedgr.stage.yml` with your real addresses. Leave ops' peer line
+   commented until the last step below. Install only the CA certificate on
+   stage1 before setup starts its agent:
+
+   ```bash
+   scp ops-ca/ca.crt ops@10.0.0.7:/tmp/ops-ca.crt
+   ssh ops@10.0.0.7 '
+     sudo install -m 644 /tmp/ops-ca.crt /usr/local/share/ca-certificates/ops-ca.crt
+     rm -f /tmp/ops-ca.crt
+     sudo update-ca-certificates
+   '
+   ```
+
+   If the agent already runs there, restart `kedgr.service` after installing
+   trust, as described in the ops walkthrough.
+
+2. **Create the backup bucket before the first API deploy.** This destination
+   uses `us-east-1`, so CreateBucket takes an empty body:
+
+   ```bash
+   curl --config - -fsS --cacert ops-ca/ca.crt \
+     --aws-sigv4 aws:amz:us-east-1:s3 -X PUT \
+     -H 'x-amz-content-sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855' \
+     https://10.0.0.8:9000/todo-backups <<EOF
+   user = "${S3_KEY}:${S3_SECRET}"
+   EOF
+   ```
+
+3. **Set up stage and keep its encryption key.** Run the remaining todo
+   commands from `todo`. Disable credential-store persistence for this setup
+   command so its JSON report includes the token read below. Create the report
+   with private permissions:
+
+   ```bash
+   cd todo
+   kedgr config validate -e stage
+   kedgr config show -e stage --origin
+   kedgr config validate -e dev
+   kedgr config validate -e prod
+   SETUP_REPORT=$(mktemp)
+   chmod 600 "$SETUP_REPORT"
+   KEDGR_TOKEN_STORE=none kedgr setup --project todo -e stage --server stage1 --json > "$SETUP_REPORT"
+   KEDGR_TODO_STAGE_TOKEN=$(jq -er '.token' "$SETUP_REPORT")
+   export KEDGR_TODO_STAGE_TOKEN
+   KEY_FILE=$(jq -er '.key_copy' "$SETUP_REPORT")
+   test -f "$KEY_FILE" && test "$(stat -c %a "$KEY_FILE")" = 600
+   KEY_ID=$(kedgr doctor --project todo -e stage --json | jq -er '.key_id')
+   test "$(basename "$KEY_FILE")" = "kedgr.todo.stage.${KEY_ID}.key"
+   ```
+
+   Validation prints `manifest valid`. Check that `config show --origin`
+   includes both the `main-db` pre-deploy backup and the warm-cache post-deploy
+   hook. Keep another copy of the 32-byte key in your password manager or
+   vault. The key ID identifies the key; it cannot replace the key when
+   recovering a state snapshot.
+
+4. **Store stage's secrets and deploy.** The S3 values are the same ones ops
+   stores as `S3_ROOT_ACCESS_KEY` and `S3_ROOT_SECRET_KEY`. Stage stores them
+   under its own names. The encoded space in the webhook header is required:
+
+   ```bash
+   printf '%s\n' "$S3_KEY" | kedgr secret set S3_ACCESS_KEY --project todo -e stage
+   printf '%s\n' "$S3_SECRET" | kedgr secret set S3_SECRET_KEY --project todo -e stage
+   printf '%s\n' 'http://10.0.0.8:8090/hook' | kedgr secret set ALERT_WEBHOOK_URL --project todo -e stage
+   printf '%s\n' "Authorization=Bearer%20${HOOK_TOKEN}" | kedgr secret set ALERT_WEBHOOK_HEADERS --project todo -e stage
+   kedgr secret set GHCR_TOKEN --project todo -e stage --registry ghcr.io
+   kedgr secret generate --project todo -e stage --manifest-dir .kedgr
+   kedgr secret list --project todo -e stage --manifest-dir .kedgr
+   kedgr secret list --project ops -e prod --manifest-dir ../ops/.kedgr
+   kedgr deploy redis --project todo -e stage --json
+   kedgr deploy postgres --project todo -e stage --json
+   read -r -p 'Todo API release tag: ' TODO_VERSION
+   kedgr deploy api --project todo -e stage --version "$TODO_VERSION" --json
+   ```
+
+   Enter the GitHub package token at the hidden prompt. Choose a published
+   todo API tag from this repository's releases. The verification scenario
+   builds its own `v1` and `v2` fixture tags in a private registry; those names
+   are not release tags to copy into this walkthrough.
+
+5. **Back up a row and restore it into a scratch database.** Open a stage peek
+   from your machine, then start the temporary forward on stage1:
+
+   ```bash
+   ssh -L 8080:127.0.0.1:8080 ops@10.0.0.7
+   # On stage1:
+   sudo docker run -d --name todo-stage-peek --network todo-stage -p 127.0.0.1:8080:8080 \
+     alpine/socat TCP-LISTEN:8080,fork,reuseaddr TCP:api-web:8080
+   ```
+
+   Leave the SSH session open. In another terminal on your machine, in
+   `todo`, create a row through the peek and capture its numeric ID from
+   the POST response:
+
+   ```bash
+   TODO_ROW=$(curl -fsS -X POST -H 'Content-Type: application/json' \
+     --data-binary '{"title":"stage backup check"}' http://127.0.0.1:8080/api/todos) || exit 1
+   TODO_ID=$(jq -er '.id | select(type == "number")' <<<"$TODO_ROW") || exit 1
+   printf 'Saved todo numeric ID: %s\n' "$TODO_ID"
+   ```
+
+   In the SSH session on stage1, remove the temporary forward:
+
+   ```bash
+   sudo docker rm -f todo-stage-peek
+   ```
+
+   Back in the same terminal on your machine where you captured `TODO_ID`,
+   take the backup and restore the row:
+
+   ```bash
+   MAIN_DB_RUN=$(kedgr backup run main-db --project todo -e stage --json)
+   MAIN_DB_KEY=$(jq -er '.key' <<<"$MAIN_DB_RUN")
+   kedgr backup list --backup main-db --project todo -e stage --json
+   kedgr exec postgres --service postgres --project todo -e stage -- createdb -U todo todo_check
+   kedgr restore "$MAIN_DB_KEY" --exec postgres --service postgres --project todo -e stage -- \
+     pg_restore -U todo -d todo_check --no-owner --exit-on-error
+   [[ "$TODO_ID" =~ ^[0-9]+$ ]] && \
+     kedgr exec postgres --service postgres --project todo -e stage -- \
+       psql -U todo -d todo_check -Atc "select id,title from todos where id=$TODO_ID"
+   ```
+
+   The scenario checks the exact saved ID and title. An encrypted `main-db`
+   payload starts with `BERTHYE1`; its next eight bytes encode the key ID,
+   which must match the description file, `backup list` and the saved key's
+   filename. Each backup writes a payload and a separate JSON description.
+   Always pass the payload's `.key` to restore.
+
+6. **Restore a volume and save agent state.** The `db-dumps` backup runs the
+   `dump-db` job first and archives its `latest.dump` file. It is gzip-compressed
+   and unencrypted. Use a new scratch volume name:
+
+   ```bash
+   DUMPS_RUN=$(kedgr backup run db-dumps --project todo -e stage --json)
+   DUMPS_KEY=$(jq -er '.key' <<<"$DUMPS_RUN")
+   kedgr restore "$DUMPS_KEY" --into todo-restore --project todo -e stage
+   ssh ops@10.0.0.7 'sudo docker volume inspect todo-restore'
+   kedgr state-backup --project todo -e stage --json
+   ```
+
+   The volume restore creates a nonempty `latest.dump`. Restoring into an
+   existing volume is refused with `target volume already exists; choose an
+   unused name`. The scenario verifies that the live volume's creation time
+   stays unchanged. State snapshots add a SQLite `.db` copy and a JSON
+   description under `todo/stage/berthy-state/`. Secret values are sealed, but
+   operation actors, secret names and other metadata remain readable without
+   the key. Restrict access to the backup bucket, and keep the key from setup
+   to recover the sealed secret values.
+
+   Every later API deploy also takes `main-db` first. With an upload failure,
+   the measured reason is `pre-deploy backup main-db failed: upload failed`.
+   The old healthy container and image stay running. With working storage,
+   the scenario verifies one new backup pair and a new healthy API container.
+
+7. **Check delivery and enable the reverse peer.** Send a test alert and read
+   the receiver. The configured probes check API health, S3 TCP connectivity
+   and the receiver's HTTP health; `peer:ops` checks the ops agent:
+
+   ```bash
+   kedgr alerts test --project todo -e stage
+   curl -fsS http://10.0.0.8:8090/alerts.json
+   curl -fsS http://10.0.0.8:8090/
+   kedgr checks --project todo -e stage --json
+   ```
+
+   `alerts test` reports `webhook: ok`. The receiver records todo/stage test
+   and deploy alerts. In the collector's detailed log, match a successful
+   API deploy's `.id` to `kedgr.operation.id` in the same record as project
+   `todo`, environment `stage` and app `api`. The scenario also verifies all
+   three probes and `peer:ops` reach `ok`.
+
+   Now follow [Watch another environment](../ops/README.md#watch-another-environment)
+   in the ops README: uncomment its todo peer line and run `kedgr apply -e prod`
+   from `ops`, now that todo's agent answers from `ops1`.
 
 ## Upgrade notes
 
