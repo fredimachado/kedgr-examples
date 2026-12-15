@@ -403,20 +403,19 @@ images_ready() {
   done <<< "$parsed"
 }
 
-# _bundle_chown_out OUT: return ownership of entries written inside OUT by
-# bundle_save (never OUT itself) to OUT's own uid:gid as seen by the container.
-_bundle_chown_out() {
-  local out="${1:-}"
-  [[ -n "$out" && -d "$out" ]] || return 0
-  local owner
-  owner="$(stat -c '%u:%g' "$out")" || return 1
-  find "$out" -mindepth 1 -exec chown -h -- "$owner" {} +
+# _bundle_chown_written OWNER PATH...: chown only the paths bundle_save created
+# (never $out itself, never runner/, no directory traversal).
+_bundle_chown_written() {
+  local owner="${1:?usage: _bundle_chown_written OWNER PATH...}"
+  shift
+  (( $# >= 1 )) || return 0
+  chown -h -- "$owner" "$@"
 }
 
 # bundle_save OUT SCENARIO...: save mode only (inside the runner's private daemon).
 # Fetches the verified CLI to OUT/kedgr, builds/pulls fixture.images + union of
 # each scenario's .images, docker-saves one tar per distinct target, writes index.tsv last.
-# Always restores ownership of created entries to OUT's owner on success and failure.
+# Restores ownership of only the paths it creates (best effort; never changes exit status).
 bundle_save() {
   local out="${1:?usage: bundle_save OUT SCENARIO...}"
   shift
@@ -425,13 +424,28 @@ bundle_save() {
 
   (
     set -euo pipefail
+    local -a written=()
     # shellcheck disable=SC2329 # invoked by EXIT trap
     _bundle_save_exit() {
       local st=$?
       set +e
       trap - EXIT
-      if ! _bundle_chown_out "$out"; then
-        st=1
+      if (( ${#written[@]} > 0 )); then
+        local -a existing=()
+        local p
+        for p in "${written[@]}"; do
+          if [[ -e "$p" || -L "$p" ]]; then
+            existing+=("$p")
+          fi
+        done
+        if (( ${#existing[@]} > 0 )); then
+          local owner=""
+          if ! owner="$(stat -c '%u:%g' "$out" 2>/dev/null)" || [[ -z "$owner" ]]; then
+            printf 'harness: warning: failed to read owner of save folder %s\n' "$out" >&2
+          elif ! _bundle_chown_written "$owner" "${existing[@]}" 2>/dev/null; then
+            printf 'harness: warning: failed to restore ownership in save folder %s\n' "$out" >&2
+          fi
+        fi
       fi
       exit "$st"
     }
@@ -477,13 +491,16 @@ bundle_save() {
     entry="$(_kedgr_read_version)"
     read -r _ fname want_sha <<< "$entry"
     mkdir -p "$out/kedgr"
+    written+=("$out/kedgr")
     chmod 755 "$out/kedgr"
+    written+=("$out/kedgr/$fname")
     cp -- "$KEDGR" "$out/kedgr/$fname"
     chmod 755 "$out/kedgr/$fname"
     got_sha="$(sha256sum "$out/kedgr/$fname" | awk '{print $1}')"
     [[ "$got_sha" == "$want_sha" ]] || die "bundle_save: copied CLI checksum mismatch for $fname"
 
     local tmp_idx="$out/.index.tsv.tmp"
+    written+=("$tmp_idx")
     : > "$tmp_idx"
     local idx=0 verb src tar_file tar_sha
     for target in "${all_targets[@]}"; do
@@ -493,6 +510,7 @@ bundle_save() {
       src="${fields[1]}"
       _images_execute_recipe "$verb" "$src" "$target" "${fields[@]:3}"
       tar_file="${idx}.tar"
+      written+=("$out/$tar_file")
       d save -o "$out/$tar_file" "$target"
       chmod 644 "$out/$tar_file"
       tar_sha="$(sha256sum "$out/$tar_file" | awk '{print $1}')"
@@ -500,6 +518,7 @@ bundle_save() {
     done
 
     chmod 644 "$tmp_idx"
+    written+=("$out/index.tsv")
     mv -f -- "$tmp_idx" "$out/index.tsv"
   )
 }
