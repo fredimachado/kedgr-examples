@@ -1132,6 +1132,12 @@ test_refuses_an_existing_container_name() {
 }
 
 test_simultaneous_claims_have_one_winner() {
+  local tmp_base="${TMPDIR:-/tmp}"
+  local log_base="${HARNESS_FAILED_LOGS_DIR:-$tmp_base}"
+  local before_tmp_failed before_log_failed
+  before_tmp_failed="$(find "$tmp_base" -maxdepth 1 -name 'kx-failed-*' 2>/dev/null | sort)"
+  before_log_failed="$(find "$log_base" -maxdepth 1 -name 'kx-failed-*' 2>/dev/null | sort)"
+
   local img_id
   img_id="$(
     outer_env "$TEST_DAEMON_DIR/tmp/race-env"
@@ -1203,6 +1209,20 @@ test_simultaneous_claims_have_one_winner() {
   live_running="$(docker inspect --format '{{.State.Running}}' "$winner_cid")"
   expect_eq "simultaneous_claims: carries winner token" "$winner_tok" "$live_tok"
   expect_eq "simultaneous_claims: container is running" "true" "$live_running"
+
+  # Remove any failed-run log directory printed by the losing claim.
+  local out_file saved_dir
+  for out_file in "$r1/out" "$r2/out"; do
+    while IFS= read -r saved_dir; do
+      [[ -n "$saved_dir" && -d "$saved_dir" ]] && rm -rf -- "$saved_dir"
+    done < <(sed -n 's/^Failed run logs saved: //p' "$out_file")
+  done
+
+  local after_tmp_failed after_log_failed
+  after_tmp_failed="$(find "$tmp_base" -maxdepth 1 -name 'kx-failed-*' 2>/dev/null | sort)"
+  after_log_failed="$(find "$log_base" -maxdepth 1 -name 'kx-failed-*' 2>/dev/null | sort)"
+  expect_eq "simultaneous_claims: no kx-failed-* folder left in TMPDIR" "$before_tmp_failed" "$after_tmp_failed"
+  expect_eq "simultaneous_claims: no kx-failed-* folder left in HARNESS_FAILED_LOGS_DIR" "$before_log_failed" "$after_log_failed"
 
   docker rm --force --volumes "$winner_cid" >/dev/null
   docker rmi "$img_id" >/dev/null 2>&1 || true
@@ -2576,6 +2596,8 @@ EOF
 
 TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/kx-testroot.XXXXXX")"
 SCENARIOS_TMP="$TEST_ROOT/scenarios"
+export HARNESS_FAILED_LOGS_DIR="$TEST_ROOT/failed-logs"
+mkdir -p "$HARNESS_FAILED_LOGS_DIR"
 
 test_run_sh_refuses_an_empty_docker_host
 test_a_forced_run_id_with_two_scenarios_is_refused
