@@ -32,22 +32,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-_ops_test_kedgr_bin() {
-  local home_dir="$1"
-  if [[ -n "${HARNESS_TEST_KEDGR:-}" && -f "$HARNESS_TEST_KEDGR" ]]; then
-    local want_sha got_sha
-    want_sha="$(awk 'NF>=3 && $1 !~ /^#/ {print $3; exit}' "$HARNESS_DIR/kedgr-versions.txt")"
-    cp -- "$HARNESS_TEST_KEDGR" "$home_dir/kedgr"
-    got_sha="$(sha256sum "$home_dir/kedgr" | awk '{print $1}')"
-    expect_eq "ops_test: HARNESS_TEST_KEDGR matches pinned sha256" "$want_sha" "$got_sha"
-    chmod +x "$home_dir/kedgr"
-    printf '%s\n' "$home_dir/kedgr"
-    return 0
-  fi
-  HOME="$home_dir" HARNESS_HOME="$home_dir" kedgr_fetch >&2
-  printf '%s\n' "$home_dir/kedgr"
-}
-
 test_ops_standalone_has_no_peer() {
   if [[ ! -f "$REPO_ROOT/ops/.kedgr/kedgr.yml" || ! -f "$REPO_ROOT/ops/.kedgr/kedgr.prod.yml" ]]; then
     expect_code "ops_standalone_no_peer: ops/.kedgr manifests exist" 0 1 "missing ops/.kedgr/kedgr.yml or kedgr.prod.yml"
@@ -65,8 +49,19 @@ test_ops_standalone_has_no_peer() {
   local rev3="$TEST_ROOT/ops-rev3"
   mkdir -p "$home_dir"
 
-  local cli_bin
-  cli_bin="$(_ops_test_kedgr_bin "$home_dir")"
+  local cli_bin=""
+  if [[ -n "${HARNESS_TEST_KEDGR:-}" && -f "$HARNESS_TEST_KEDGR" ]]; then
+    local want_sha got_sha
+    want_sha="$(awk 'NF>=3 && $1 !~ /^#/ {print $3; exit}' "$HARNESS_DIR/kedgr-versions.txt")"
+    cp -- "$HARNESS_TEST_KEDGR" "$home_dir/kedgr"
+    got_sha="$(sha256sum "$home_dir/kedgr" | awk '{print $1}')"
+    expect_eq "ops_standalone_no_peer: HARNESS_TEST_KEDGR matches pinned sha256" "$want_sha" "$got_sha"
+    chmod +x "$home_dir/kedgr"
+    cli_bin="$home_dir/kedgr"
+  else
+    HOME="$home_dir" HARNESS_HOME="$home_dir" kedgr_fetch
+    cli_bin="$KEDGR"
+  fi
 
   # Real local config validate and config show on the standalone ops manifest.
   local val_out val_rc=0
