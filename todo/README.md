@@ -277,7 +277,8 @@ The guide's steps 7 to 10 add them.
 The [stage overlay](.kedgr/kedgr.stage.yml) puts todo on `stage1` at
 `10.0.0.7` and uses the separate [ops example](../ops/README.md) on `ops1`
 at `10.0.0.8`. It adds encrypted Postgres command backups, an unencrypted
-dump-volume backup, encrypted agent state snapshots, probes, webhook alerts,
+dump-volume backup, SQLite agent state snapshots with sealed secret values,
+probes, webhook alerts,
 peer monitoring and OTLP export. The API's pre-deploy backup runs before its
 migrations; the base post-deploy warm-cache hook stays in place.
 
@@ -370,9 +371,20 @@ secrets; curl reads its credentials from stdin too.
    builds its own `v1` and `v2` fixture tags in a private registry; those names
    are not release tags to copy into this walkthrough.
 
-5. **Back up a row and restore it into a scratch database.** Add a todo using
-   the SSH peek from the deploy steps, changing its network to `todo-stage`.
-   Keep the created row's numeric ID. Take the backup after creating the row:
+5. **Back up a row and restore it into a scratch database.** Open a stage peek
+   from your machine, then start the temporary forward on stage1:
+
+   ```bash
+   ssh -L 8080:127.0.0.1:8080 ops@10.0.0.7
+   # On stage1:
+   docker run -d --name todo-stage-peek --network todo-stage -p 127.0.0.1:8080:8080 \
+     alpine/socat TCP-LISTEN:8080,fork,reuseaddr TCP:api-web:8080
+   # Open http://localhost:8080 on your machine and add a todo. When done, on stage1:
+   docker rm -f todo-stage-peek
+   ```
+
+   Keep the created row's numeric ID. Back on your machine in `todo`, take
+   the backup after creating the row:
 
    ```bash
    MAIN_DB_RUN=$(kedgr backup run main-db --project todo -e stage --json)
@@ -408,8 +420,11 @@ secrets; curl reads its credentials from stdin too.
    The volume restore creates a nonempty `latest.dump`. Restoring into an
    existing volume is refused with `target volume already exists; choose an
    unused name`. The scenario verifies that the live volume's creation time
-   stays unchanged. State snapshots add a `.db` payload and a JSON description
-   under `todo/stage/berthy-state/`; keep the encryption key from setup.
+   stays unchanged. State snapshots add a SQLite `.db` copy and a JSON
+   description under `todo/stage/berthy-state/`. Secret values are sealed, but
+   operation actors, secret names and other metadata remain readable without
+   the key. Restrict access to the backup bucket, and keep the key from setup
+   to recover the sealed secret values.
 
    Every later API deploy also takes `main-db` first. With an upload failure,
    the measured reason is `pre-deploy backup main-db failed: upload failed`.
