@@ -65,7 +65,10 @@ _ops_s3_data_volume_meta() {
   vol="$(_ops_single_line "s3 /data volume name" "$vol")"
   meta="$(server_root ops1 docker volume inspect --format '{{.Name}}|{{.CreatedAt}}' "$vol")" \
     || die "ops: failed to inspect s3 volume $vol"
-  _ops_single_line "s3 volume metadata" "$meta"
+  meta="$(_ops_single_line "s3 volume metadata" "$meta")" || die "ops: invalid s3 volume metadata"
+  [[ "$meta" =~ ^[^\|[:space:]]+\|[^\|[:space:]]+$ ]] \
+    || die "ops: expected s3 volume Name|CreatedAt; got: $meta"
+  printf '%s\n' "$meta"
 }
 
 _ops_otel_record_for_deploy() {
@@ -235,8 +238,8 @@ ops_assert() {
     "https://${OPS_ADDR}:9000/${bucket}/persist.txt")" || die "ops_assert: signed PUT failed"
   expect_eq "ops_assert: signed PUT to private bucket returns 200" "200" "$put_code"
 
-  local vol_before vol_after s3_redep keys_after got_bytes
-  vol_before="$(_ops_s3_data_volume_meta)"
+  local vol_before vol_after s3_redep keys_after got_sha
+  vol_before="$(_ops_s3_data_volume_meta)" || die "ops_assert: s3 volume metadata before redeploy failed"
   s3_redep="$(deploy_compose ops prod "$OPS_DIR" s3)" || die "ops_assert: s3 redeploy failed"
   expect_eq "ops_assert: s3 redeploy succeeded" "succeeded" "$(jq -r '.state // empty' <<<"$s3_redep")"
   wait_until 60 "s3 TLS after redeploy" _ops_s3_tls_ready
@@ -244,10 +247,10 @@ ops_assert() {
   keys_after="$(s3_keys "https://${OPS_ADDR}:9000" "$bucket" "")" \
     || die "ops_assert: s3_keys after redeploy failed"
   expect_eq "ops_assert: s3_keys keeps persist.txt after redeploy" "persist.txt" "$keys_after"
-  got_bytes="$(s3_get "https://${OPS_ADDR}:9000" "$bucket" persist.txt)" \
+  got_sha="$(set -o pipefail; s3_get "https://${OPS_ADDR}:9000" "$bucket" persist.txt | sha256sum | awk '{print $1}')" \
     || die "ops_assert: s3_get after redeploy failed"
-  expect_eq "ops_assert: s3_get bytes match after redeploy" "$test_body" "$got_bytes"
-  vol_after="$(_ops_s3_data_volume_meta)"
+  expect_eq "ops_assert: s3_get SHA-256 matches after redeploy" "$test_sha" "$got_sha"
+  vol_after="$(_ops_s3_data_volume_meta)" || die "ops_assert: s3 volume metadata after redeploy failed"
   expect_eq "ops_assert: s3 data volume Name|CreatedAt unchanged" "$vol_before" "$vol_after"
 
   # Alert receiver auth checks and kedgr alerts test delivery.
@@ -283,10 +286,19 @@ ops_assert() {
 
   alerts_html="$(curl -fsS --max-time 10 "http://${OPS_ADDR}:8090/")" \
     || die "ops_assert: GET / failed"
-  expect_contains "ops_assert: / HTML shows ops project" "$alerts_html" "<td>ops</td>"
-  expect_contains "ops_assert: / HTML shows prod environment" "$alerts_html" "<td>prod</td>"
-  expect_contains "ops_assert: / HTML shows test kind" "$alerts_html" "<td>test</td>"
-  expect_contains "ops_assert: / HTML shows test alert text" "$alerts_html" "test alert from kedgr"
+  # The receiver emits ten cells per row; do not borrow fields from other alerts.
+  if awk 'BEGIN { RS="</tr>" }
+    {
+      n=split($0, cell, /<td>|<\/td>/)
+      if (n == 21 && cell[4] == "ops" && cell[6] == "prod" &&
+          cell[10] == "test" && index(cell[20], "test alert from kedgr")) found=1
+    }
+    END { exit(found ? 0 : 1) }
+  ' <<<"$alerts_html"; then
+    expect_code "ops_assert: / HTML test row has ops/prod, test kind and alert text" 0 0 ""
+  else
+    expect_code "ops_assert: / HTML test row has ops/prod, test kind and alert text" 0 1 "$alerts_html"
+  fi
 
   # Telemetry: run another alerts deploy with otel already answering and match the exact op ID.
   local out op_id otel_cid otel_logs matched

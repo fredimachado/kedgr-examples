@@ -21,6 +21,8 @@ source "$HARNESS_DIR/images.sh"
 source "$HARNESS_DIR/manifest.sh"
 # shellcheck source=../kedgr.sh
 source "$HARNESS_DIR/kedgr.sh"
+# shellcheck source=../scenarios/ops.lib.sh
+source "$HARNESS_DIR/scenarios/ops.lib.sh"
 
 TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/kx-ops-test.XXXXXX")"
 cleanup() {
@@ -196,9 +198,14 @@ test_ops_images_and_compose_use_docker_hub_paths() {
   expect_contains "ops_images: builds ops/alerts as fredimachado/ops-alerts:v1.0.1 with VERSION=v1.0.1" \
     "$parsed" $'build\tops/alerts\tfredimachado/ops-alerts:v1.0.1\tVERSION=v1.0.1'
 
-  local fixture_s3
-  fixture_s3="$(parse_images_file "$HARNESS_DIR/fixture.images" | awk -F'\t' '$3 == "versity/versitygw:v1.12.0" {print; exit}')"
-  expect_contains "ops_images: repeats exact H3 S3 pull line from fixture.images" "$parsed" "$fixture_s3"
+  local fixture_s3 ops_s3
+  fixture_s3="$(parse_images_file "$HARNESS_DIR/fixture.images" | awk -F'\t' '$1 == "pull" && $2 ~ /^versity\/versitygw[:@]/ {print}')"
+  if [[ -z "$fixture_s3" || "$fixture_s3" == *$'\n'* ]]; then
+    expect_code "ops_images: exactly one nonempty H3 S3 fixture record" 0 1 "$fixture_s3"
+  else
+    ops_s3="$(awk -F'\t' -v record="$fixture_s3" '$0 == record {print}' <<<"$parsed")"
+    expect_eq "ops_images: repeats exact H3 S3 pull record from fixture.images" "$fixture_s3" "$ops_s3"
+  fi
   expect_contains "ops_images: pulls pinned otel/opentelemetry-collector" "$parsed" $'pull\totel/opentelemetry-collector:'
 
   local f img mapped
@@ -212,10 +219,127 @@ test_ops_images_and_compose_use_docker_hub_paths() {
     local map_rc=0
     mapped="$(registry_name "$img" 2>&1)" || map_rc=$?
     expect_code "ops_images: $f image ($img) is an unqualified Docker Hub path" 0 "$map_rc" "$mapped"
-    expect_contains "ops_images: $f image ($mapped) is listed in ops.images" "$parsed" $'\t'"$mapped"
+    local target
+    target="$(awk -F'\t' -v ref="$mapped" '$3 == ref {print $3}' <<<"$parsed")"
+    expect_eq "ops_images: $f image ($mapped) is a target in ops.images" "$mapped" "$target"
   done
 }
 
+_test_ops_assert() (
+  local fault="$1"
+  OPS_ADDR=127.0.0.1 OPS_DIR=/unused CA_CRT=/unused
+  S3_ACCESS_KEY=throwaway S3_SECRET_KEY=throwaway HOOK_TOKEN=throwaway
+  PASS_COUNT=0 FAIL_COUNT=0
+  _ops_rand_hex() { printf abcd; }
+  s3_make_bucket() { :; }
+  s3_keys() { [[ -f "$TEST_ROOT/put" ]] && printf persist.txt; return 0; }
+  s3_get() {
+    printf ops-persist-abcd
+    [[ "$fault" != newline ]] || printf '\n'
+    [[ "$fault" != get-failed ]]
+  }
+  deploy_compose() { printf '{"state":"succeeded","id":"op-test"}'; }
+  wait_until() { :; }
+  server_root() {
+    case "$*" in
+      *'docker ps'*) printf cid ;;
+      *'docker volume inspect'*)
+        case "$fault" in
+          missing-time) printf 'data|' ;;
+          missing-name) printf '|2026-12-16T00:00:00Z' ;;
+          multiple-meta) printf 'data|time\nother|time' ;;
+          *) printf 'data|2026-12-16T00:00:00Z' ;;
+        esac ;;
+      *) printf data ;;
+    esac
+    [[ "$fault" != inspect-failed ]]
+  }
+  # Exercise both captures even when errexit is suppressed by the caller.
+  if [[ "$fault" == before-failed || "$fault" == after-failed ]]; then
+    _ops_s3_data_volume_meta() {
+      printf 'data|2026-12-16T00:00:00Z'
+      if [[ -f "$TEST_ROOT/meta" ]]; then
+        [[ "$fault" != after-failed ]] || return 1
+      else
+        touch "$TEST_ROOT/meta"
+        [[ "$fault" != before-failed ]] || return 1
+      fi
+    }
+  fi
+  curl() {
+    case "$*" in
+      *--data-binary*) cat >/dev/null; touch "$TEST_ROOT/put"; printf 200 ;;
+      */hook) [[ "$*" == *Authorization:* ]] && printf 204 || printf 401 ;;
+      */alerts.json) printf '[{"kind":"test","project":"ops","environment":"prod","received":"now"}]' ;;
+      *)
+        local project=ops environment=prod kind=test text='test alert from kedgr'
+        case "$fault" in
+          html-project) project=wrong ;;
+          html-environment) environment=wrong ;;
+          html-kind) kind=wrong ;;
+          html-text) text=wrong ;;
+        esac
+        printf '<table><tr><td>now</td><td>ops</td><td>prod</td><td></td><td>probe</td><td>test</td><td></td><td>test alert from kedgr</td><td></td><td>unrelated</td></tr>'
+        printf '<tr><td>now</td><td>%s</td><td>%s</td><td></td><td>%s</td><td>test</td><td>ok</td><td></td><td></td><td>%s</td></tr></table>' "$project" "$environment" "$kind" "$text"
+        ;;
+    esac
+  }
+  k_env() { [[ "$*" == *'alerts test'* ]] && printf 'webhook: ok' || printf '[]'; }
+  k_local() { printf '{"peers":null}'; }
+  server_ssh() {
+    if [[ "$*" == *'docker ps'* ]]; then printf cid; else
+      printf 'LogRecord #0\nkedgr.operation.id: Str(op-test)\nkedgr.project: Str(ops)\nkedgr.app: Str(alerts)\nkedgr.operation.kind: Str(deploy)\n'
+    fi
+  }
+  rm -f "$TEST_ROOT/put" "$TEST_ROOT/meta"
+  ops_assert
+  finish
+)
+
+test_ops_assert_rejects_bad_evidence() {
+  local fault out rc
+  for fault in none before-failed after-failed inspect-failed missing-time missing-name multiple-meta newline get-failed html-project html-environment html-kind html-text; do
+    rc=0
+    out="$(_test_ops_assert "$fault" 2>&1)" || rc=$?
+    if [[ "$fault" == none ]]; then
+      expect_code "ops_assert evidence: valid fixture passes" 0 "$rc" "$out"
+    else
+      expect_code "ops_assert evidence: rejects $fault" 1 "$((rc != 0))" "$out"
+    fi
+  done
+}
+
+test_ops_image_checks_reject_bad_evidence() {
+  local fault out rc fixture="$TEST_ROOT/image-evidence"
+  mkdir -p "$fixture/scenarios" "$fixture/repo/ops/.kedgr/deploy"
+  for fault in missing-fixture newer-fixture duplicate-fixture wrong-target; do
+    cp "$HARNESS_DIR/fixture.images" "$fixture/fixture.images"
+    cp "$HARNESS_DIR/scenarios/ops.images" "$fixture/scenarios/ops.images"
+    cp "$REPO_ROOT"/ops/.kedgr/deploy/{s3,otel}.yml "$fixture/repo/ops/.kedgr/deploy/"
+    case "$fault" in
+      missing-fixture) sed -i '/versity\/versitygw/d' "$fixture/fixture.images" ;;
+      newer-fixture) sed -i 's/versitygw:v1.12.0/versitygw:v9.9.9/g' "$fixture/fixture.images" ;;
+      duplicate-fixture)
+        sed -n '/versity\/versitygw/s/versitygw:v1.12.0$/versitygw:v9.9.9/p' "$fixture/fixture.images" >> "$fixture/fixture.images.copy"
+        cat "$fixture/fixture.images.copy" >> "$fixture/fixture.images"
+        ;;
+      wrong-target)
+        sed -i 's/versity\/versitygw:v1.12.0$/versity\/other:v1.12.0/' "$fixture/fixture.images" "$fixture/scenarios/ops.images"
+        ;;
+    esac
+    rc=0
+    out="$(
+      HARNESS_DIR="$fixture" REPO_ROOT="$fixture/repo"
+      PASS_COUNT=0 FAIL_COUNT=0
+      test_ops_images_and_compose_use_docker_hub_paths 2>&1
+      finish
+    )" || rc=$?
+    expect_code "ops_images evidence: rejects $fault" 1 "$((rc != 0))" "$out"
+  done
+}
+
+test_ops_image_checks_reject_bad_evidence
+test_ops_assert_rejects_bad_evidence
 test_ops_standalone_has_no_peer
 test_ops_alerts_tag_mismatch_fails_before_deploy
 test_ops_images_and_compose_use_docker_hub_paths
