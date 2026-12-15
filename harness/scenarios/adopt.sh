@@ -48,21 +48,34 @@ _adopt_single_line() {
   printf '%s\n' "$val"
 }
 
+_adopt_api_cid() {
+  local cid
+  cid=$(server_ssh tasks1 "docker ps -q --filter label=com.docker.swarm.service.name=tasks_api") \
+    || die "inspect running tasks_api container ID"
+  _adopt_single_line "running tasks_api container ID" "$cid"
+}
+
+_adopt_compose_cid() {
+  local svc="$1" cid
+  cid=$(server_ssh tasks1 "docker ps -aq --filter label=com.docker.compose.project=tasksdata --filter label=com.docker.compose.service=$svc") \
+    || die "inspect $svc container ID"
+  _adopt_single_line "$svc container ID" "$cid"
+}
+
 _adopt_identities() {
-  local svc_id svc_img pg_id redis_id vol_info db_cnt
+  local svc_id svc_img api_cid pg_id redis_id vol_info db_cnt
   svc_id=$(server_ssh tasks1 "docker service inspect --format '{{.ID}}' tasks_api") || die "inspect tasks_api ID"
   svc_id=$(_adopt_single_line "tasks_api service ID" "$svc_id")
   svc_img=$(server_ssh tasks1 "docker service inspect --format '{{.Spec.TaskTemplate.ContainerSpec.Image}}' tasks_api") || die "inspect tasks_api image"
   svc_img=$(_adopt_single_line "tasks_api image" "$svc_img")
-  pg_id=$(server_ssh tasks1 "docker ps -aq --filter label=com.docker.compose.project=tasksdata --filter label=com.docker.compose.service=postgres") || die "inspect postgres container ID"
-  pg_id=$(_adopt_single_line "postgres container ID" "$pg_id")
-  redis_id=$(server_ssh tasks1 "docker ps -aq --filter label=com.docker.compose.project=tasksdata --filter label=com.docker.compose.service=redis") || die "inspect redis container ID"
-  redis_id=$(_adopt_single_line "redis container ID" "$redis_id")
+  api_cid=$(_adopt_api_cid)
+  pg_id=$(_adopt_compose_cid postgres)
+  redis_id=$(_adopt_compose_cid redis)
   vol_info=$(server_ssh tasks1 "docker volume inspect --format '{{.Name}}|{{.CreatedAt}}' tasksdata_pgdata") || die "inspect tasksdata_pgdata volume"
   vol_info=$(_adopt_single_line "tasksdata_pgdata volume" "$vol_info")
   db_cnt=$(server_ssh tasks1 "docker exec '$pg_id' psql -U tasks -d tasks -Atc 'select count(*) from todos'") || die "query todos count"
   db_cnt=$(_adopt_single_line "todos count" "$db_cnt")
-  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$svc_id" "$svc_img" "$pg_id" "$redis_id" "$vol_info" "$db_cnt"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$svc_id" "$svc_img" "$api_cid" "$pg_id" "$redis_id" "$vol_info" "$db_cnt"
 }
 
 _adopt_data_healthy() {
@@ -149,7 +162,7 @@ expect_eq "before: GET /api/todos returns created row" "$todo_title" \
 
 # Save pre-setup object identities and database count.
 snap0=$(_adopt_identities)
-IFS=$'\t' read -r svc_id_0 ref pg_id_0 redis_id_0 vol_0 db_cnt_0 <<<"$snap0"
+IFS=$'\t' read -r svc_id_0 ref api_cid_0 pg_id_0 redis_id_0 vol_0 db_cnt_0 <<<"$snap0"
 ref_digest=$(pinned_digest "$ref" "$REG/fredimachado/todo-api") || die "expected tagless pinned ref on tasks_api, got: $ref"
 expect_eq "before: tasks_api service digest matches v1" "$digest" "$ref_digest"
 expect_eq "before: database has 1 todo" "1" "$db_cnt_0"
@@ -237,16 +250,25 @@ peek_get=$(server_ssh tasks1 "curl -fsS http://127.0.0.1:8080/api/todos") || die
 expect_eq "step 3: pre-adoption todo readable via tasks_api:8080 forward" "$todo_title" \
   "$(jq -r --argjson id "$todo_id" '[.[] | select(.id == $id)][0].title // empty' <<<"$peek_get")"
 
-ref_after_rm=$(server_ssh tasks1 "docker service inspect --format '{{.Spec.TaskTemplate.ContainerSpec.Image}}' tasks_api") \
-  || die "inspect image after publish-rm"
+snap_adopt=$(_adopt_identities)
+IFS=$'\t' read -r svc_id_post_rm ref_after_rm api_cid_post_rm pg_id_post_rm redis_id_post_rm vol_post_rm db_cnt_post_rm <<<"$snap_adopt"
+expect_eq "step 3: tasks_api service ID unchanged after port removal" "$svc_id_0" "$svc_id_post_rm"
 expect_eq "step 3: tasks_api image ref still equals before ref" "$ref" "$ref_after_rm"
-expect_eq "step 3: identities unchanged after port removal" "$snap0" "$(_adopt_identities)"
+if [[ "$api_cid_post_rm" != "$api_cid_0" ]]; then
+  expect_code "step 3: Swarm restarted tasks_api task on --publish-rm 8080" 0 0 ""
+else
+  expect_code "step 3: Swarm restarted tasks_api task on --publish-rm 8080" 0 1 "$api_cid_post_rm"
+fi
+expect_eq "step 3: Postgres container ID unchanged after port removal" "$pg_id_0" "$pg_id_post_rm"
+expect_eq "step 3: Redis container ID unchanged after port removal" "$redis_id_0" "$redis_id_post_rm"
+expect_eq "step 3: volume unchanged after port removal" "$vol_0" "$vol_post_rm"
+expect_eq "step 3: todos count unchanged after port removal" "$db_cnt_0" "$db_cnt_post_rm"
 
 # Repeat the identical dry run after removing only the port.
 api_dry=$(deploy_image tasks prod "$DIR" api "$digest" --adopt --dry-run) || die "api --adopt --dry-run failed after port removal"
 expect_contains "A-c: api adoption plan lists dropped stack namespace label" "$api_dry" "com.docker.stack.namespace"
 expect_contains "A-c: api adoption plan lists dropped stack image label" "$api_dry" "com.docker.stack.image"
-expect_eq "A-d: identities unchanged after api --adopt --dry-run" "$snap0" "$(_adopt_identities)"
+expect_eq "A-d: identities unchanged after api --adopt --dry-run" "$snap_adopt" "$(_adopt_identities)"
 
 # Preview Compose adoption.
 data_dry=$(deploy_compose tasks prod "$DIR" data --adopt --dry-run) || die "data --adopt --dry-run failed"
@@ -260,7 +282,7 @@ if jq -e '
 else
   expect_code "A-c: data --adopt --dry-run keeps postgres, redis and tasksdata_pgdata" 0 1 "$data_dry"
 fi
-expect_eq "A-d: identities unchanged after data --adopt --dry-run" "$snap0" "$(_adopt_identities)"
+expect_eq "A-d: identities unchanged after data --adopt --dry-run" "$snap_adopt" "$(_adopt_identities)"
 
 # 5. Staged negative variants: missing project_name (dry-run only) and mismatched Postgres tag (A-e).
 var_noproj="$HOME/staged/tasks-noproj"
@@ -288,7 +310,7 @@ if grep -Fxq -- "tasks-prod-data" <<<"$ps_after_noproj"; then
 else
   expect_code "wrong project_name: no tasks-prod-data container created" 0 0 ""
 fi
-expect_eq "A-d: identities unchanged after wrong project_name dry-run" "$snap0" "$(_adopt_identities)"
+expect_eq "A-d: identities unchanged after wrong project_name dry-run" "$snap_adopt" "$(_adopt_identities)"
 
 var_pgtag="$HOME/staged/tasks-pgtag"
 stage_manifest /src/adopt/.kedgr "$var_pgtag" prod \
@@ -302,6 +324,7 @@ if jq -e '[.compose.services[] | select(.name == "postgres" and .action == "recr
 else
   expect_code "A-e: mismatched Postgres tag dry-run identifies postgres recreate" 0 1 "$pgtag_dry"
 fi
+expect_eq "A-d: identities unchanged after mismatched Postgres tag dry-run" "$snap_adopt" "$(_adopt_identities)"
 
 pgtag_adopt_out=""
 if pgtag_adopt_out=$(deploy_compose tasks prod "$var_pgtag" data --adopt 2>&1); then
@@ -310,7 +333,7 @@ else
   expect_code "A-e: mismatched Postgres tag refused on --adopt" 1 1 ""
   expect_contains "A-e: refusal message says adoption would change" "$pgtag_adopt_out" "adoption would change"
 fi
-expect_eq "A-e: identities and data unchanged after mismatch refusal" "$snap0" "$(_adopt_identities)"
+expect_eq "A-e: identities and data unchanged after mismatch refusal" "$snap_adopt" "$(_adopt_identities)"
 
 # 6. Real adoption of data and api, first deploy of api to v2 (A-f), then allowed data recreate.
 data_adopt=$(deploy_compose tasks prod "$DIR" data --adopt) || die "real data --adopt failed"
@@ -318,14 +341,19 @@ expect_eq "step 5: data --adopt succeeded" "succeeded" "$(jq -r '.state // empty
 
 api_adopt=$(deploy_image tasks prod "$DIR" api "$digest" --adopt) || die "real api --adopt failed"
 expect_eq "step 5: api --adopt succeeded" "succeeded" "$(jq -r '.state // empty' <<<"$api_adopt")"
-expect_eq "A-d: all identities and ref identical after real adoption" "$snap0" "$(_adopt_identities)"
+expect_eq "A-d: all identities (including API container ID) and ref identical after real adoption" "$snap_adopt" "$(_adopt_identities)"
 
 api_v2=$(deploy_image tasks prod "$DIR" api v2) || die "deploy api v2 failed"
 expect_eq "step 6: deploy api v2 succeeded" "succeeded" "$(jq -r '.state // empty' <<<"$api_v2")"
 
 snap_v2=$(_adopt_identities)
-IFS=$'\t' read -r svc_id_v2 ref_v2 pg_id_v2 redis_id_v2 vol_v2 db_cnt_v2 <<<"$snap_v2"
+IFS=$'\t' read -r svc_id_v2 ref_v2 api_cid_v2 pg_id_v2 redis_id_v2 vol_v2 db_cnt_v2 <<<"$snap_v2"
 expect_eq "step 6: tasks_api service ID unchanged (updated, not replaced)" "$svc_id_0" "$svc_id_v2"
+if [[ "$api_cid_v2" != "$api_cid_post_rm" ]]; then
+  expect_code "step 6: tasks_api task container replaced by rolling update" 0 0 ""
+else
+  expect_code "step 6: tasks_api task container replaced by rolling update" 0 1 "$api_cid_v2"
+fi
 expect_eq "A-f: Postgres container ID unchanged after api v2 deploy" "$pg_id_0" "$pg_id_v2"
 expect_eq "A-f: Redis container ID unchanged after api v2 deploy" "$redis_id_0" "$redis_id_v2"
 expect_eq "A-f: tasksdata_pgdata volume unchanged after api v2 deploy" "$vol_0" "$vol_v2"
@@ -358,6 +386,17 @@ stage_manifest /src/adopt/.kedgr "$var_label" prod \
 
 data_recreate=$(deploy_compose tasks prod "$var_label" data --allow-recreate) || die "data --allow-recreate failed"
 expect_eq "step 7: data --allow-recreate succeeded" "succeeded" "$(jq -r '.state // empty' <<<"$data_recreate")"
+pg_id_rec=$(_adopt_compose_cid postgres)
+redis_id_rec=$(_adopt_compose_cid redis)
+expect_eq "step 7: Postgres container ID unchanged after Redis label change" "$pg_id_0" "$pg_id_rec"
+if [[ "$redis_id_rec" != "$redis_id_0" ]]; then
+  expect_code "step 7: Redis container recreated with new ID" 0 0 ""
+else
+  expect_code "step 7: Redis container recreated with new ID" 0 1 "$redis_id_rec"
+fi
+redis_label_rec=$(server_ssh tasks1 "docker inspect --format '{{index .Config.Labels \"adopt.check\"}}' '$redis_id_rec'") \
+  || die "inspect adopt.check label on Redis after recreate"
+expect_eq "step 7: adopt.check label present on recreated Redis" "1" "$redis_label_rec"
 vol_rec=$(server_ssh tasks1 "docker volume inspect --format '{{.Name}}|{{.CreatedAt}}' tasksdata_pgdata") \
   || die "inspect volume after recreate"
 expect_eq "step 7: tasksdata_pgdata volume unchanged after recreate" "$vol_0" "$vol_rec"
@@ -365,6 +404,17 @@ _adopt_assert_psql "step 7: saved row intact after recreate" "select id,title fr
 
 data_restore=$(deploy_compose tasks prod "$DIR" data --allow-recreate) || die "data return --allow-recreate failed"
 expect_eq "step 7: data return to original file succeeded" "succeeded" "$(jq -r '.state // empty' <<<"$data_restore")"
+pg_id_rest=$(_adopt_compose_cid postgres)
+redis_id_rest=$(_adopt_compose_cid redis)
+expect_eq "step 7: Postgres container ID unchanged after restore" "$pg_id_0" "$pg_id_rest"
+if [[ "$redis_id_rest" != "$redis_id_rec" ]]; then
+  expect_code "step 7: Redis container recreated with new ID on restore" 0 0 ""
+else
+  expect_code "step 7: Redis container recreated with new ID on restore" 0 1 "$redis_id_rest"
+fi
+redis_label_rest=$(server_ssh tasks1 "docker inspect --format '{{index .Config.Labels \"adopt.check\"}}' '$redis_id_rest'") \
+  || die "inspect adopt.check label on Redis after restore"
+expect_eq "step 7: adopt.check label removed from restored Redis" "" "$redis_label_rest"
 vol_rest=$(server_ssh tasks1 "docker volume inspect --format '{{.Name}}|{{.CreatedAt}}' tasksdata_pgdata") \
   || die "inspect volume after return"
 expect_eq "step 7: tasksdata_pgdata volume unchanged after return" "$vol_0" "$vol_rest"
