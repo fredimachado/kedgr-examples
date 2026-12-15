@@ -19,6 +19,14 @@ apps:
       web:
         service: tasks_api          # the name docker stack deploy gave it
         port: 8080
+        health:
+          # The image has no curl: /app/bin/healthcheck calls http://127.0.0.1:$PORT/health.
+          # Adoption requires the role (or live Swarm service) to declare its health check.
+          test: ["CMD", "/app/bin/healthcheck"]
+          interval: 15s
+          timeout: 5s
+          start_period: 30s
+          retries: 3
     env:
       plain:
         DB_HOST: tasks-db

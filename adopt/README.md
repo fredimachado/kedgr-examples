@@ -110,12 +110,12 @@ docker ps --filter label=com.docker.compose.project=tasksdata \
   --format '{{.Label "com.docker.compose.service"}} {{.ID}}'
 ```
 
-> **Note (Kedgr v3.0.0):** A Swarm service started from a tagged reference
-> (`repo:tag`) retains the tag when Docker pins the digest
-> (`repo:tag@sha256:...`), and Kedgr v3.0.0 refuses `--version` for it with
-> `adoption selector must match the running digest` (a Kedgr issue is tracked
-> to accept tagged pins). Deploying the stack from the tagless
-> `repo@sha256:...` reference avoids that mismatch.
+> **Note (Kedgr v3.0.0):** A stack deployed from a tagged reference
+> (`image:tag`) cannot be adopted yet under v3.0.0: Docker retains the tag when
+> pinning the digest (`repo:tag@sha256:...`), and Kedgr refuses `--version`
+> for it ([kedgr#603](https://github.com/fredimachado/kedgr/issues/603)).
+> Deploying the stack from the tagless `repo@sha256:...` reference avoids that
+> mismatch.
 
 ## Take over with Kedgr
 
@@ -237,7 +237,12 @@ without changing anything:
 kedgr deploy api -e prod --version sha256:<running-digest> --adopt --dry-run
 ```
 
-Kedgr stops with `unsafe or incompatible adoption service`.
+In Kedgr v3.0.0, a refused adoption dry run prints only
+`agent returned HTTP 400: operation unavailable or invalid`
+([kedgr#607](https://github.com/fredimachado/kedgr/issues/607)). A real
+`--adopt` while the port is still published also refuses without changing
+anything and points to `kedgr diagnostics <id>`, which reports
+`preflight adoption service specification`.
 
 Removing the published port makes Swarm restart the task. This is the one step
 with user-visible risk, so make sure external traffic already has another way
@@ -353,18 +358,26 @@ run the same command.
 
 ## Rules and pitfalls to watch for
 
-- **Unadoptable service settings.** Kedgr refuses an image service with
-  `unsafe or incompatible adoption service` if it has a published port, a host
-  mount, a Swarm secret or config, added capabilities, privileges, custom DNS,
-  hosts or sysctls, a non-default isolation mode or a non-replicated mode.
+- **Unadoptable service settings.** Kedgr refuses an image service if it has a
+  published port, a host mount, a Swarm secret or config, added capabilities,
+  privileges, custom DNS, hosts or sysctls, a non-default isolation mode or a
+  non-replicated mode. In Kedgr v3.0.0, `--adopt --dry-run` prints
+  `agent returned HTTP 400: operation unavailable or invalid`
+  ([kedgr#607](https://github.com/fredimachado/kedgr/issues/607)), and
+  `kedgr diagnostics` on a failed `--adopt` reports
+  `preflight adoption service specification`.
+- **Health check declared on the role.** Kedgr v3.0.0 adopts a service only
+  when the manifest role (or the live Swarm service spec) declares its health
+  check; a `HEALTHCHECK` baked into the Docker image alone does not count. That
+  is why `.kedgr/kedgr.yml` sets `apps.api.roles.web.health`.
 - **Single shared network.** The service's only attached network must be the
   shared attachable overlay (`tasks_net`).
 - **Pinned image digest.** In Kedgr v3.0.0, the live Swarm service must run a
   tagless pinned digest from the manifest's configured repository
   (`ghcr.io/fredimachado/todo-api@sha256:...`), and `--adopt` takes that
-  `sha256:...` digest in `--version`. A service started from a tagged reference
-  retains `:tag@sha256:...`, which v3.0.0 refuses with
-  `adoption selector must match the running digest`.
+  `sha256:...` digest in `--version`. A stack deployed from `image:tag` retains
+  `:tag@sha256:...` and cannot be adopted yet under v3.0.0
+  ([kedgr#603](https://github.com/fredimachado/kedgr/issues/603)).
 - **Keep `project_name` exact.** Without `project_name: tasksdata`, Kedgr
   would derive `tasks-prod-data` and create a new, empty
   `tasks-prod-data_pgdata` volume beside the existing one — the mistake that
