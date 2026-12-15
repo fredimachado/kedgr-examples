@@ -1,0 +1,65 @@
+name: thumbs release
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'thumbs/**'
+      - '!**.md'
+      - '.github/workflows/thumbs.yml'
+      - '.github/workflows/thumbs-release.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: thumbs-release
+  cancel-in-progress: false
+env:
+  IMAGE: ghcr.io/fredimachado/thumbs
+  VERSION: v1.0.${{ github.run_number }}
+  RELEASE: thumbs-v1.0.${{ github.run_number }}
+jobs:
+  checks:
+    uses: ./.github/workflows/thumbs.yml
+    permissions:
+      contents: read
+  publish:
+    needs: checks
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and publish
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: thumbs/app
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          tags: ${{ env.IMAGE }}:${{ env.VERSION }}
+          build-args: |
+            VERSION=${{ env.VERSION }}
+            COMMIT=${{ github.sha }}
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          printf 'Thumbs %s, built from %s.\n\nImage: %s@%s\n' "$VERSION" "$GITHUB_SHA" "$IMAGE" "$DIGEST" > notes.md
+          if gh release view "$RELEASE" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release edit "$RELEASE" --repo "$GITHUB_REPOSITORY" --notes-file notes.md
+          else
+            gh release create "$RELEASE" --repo "$GITHUB_REPOSITORY" --latest=false \
+              --target "$GITHUB_SHA" --title "$RELEASE" --notes-file notes.md
+          fi

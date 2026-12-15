@@ -20,6 +20,7 @@ two servers needs, written as an inventory for
 
 ## How the repository is built and released
 
+- `thumbs.yml` verifies thumbs and `thumbs-release.yml` publishes `ghcr.io/fredimachado/thumbs:v1.0.N` with a `thumbs-v1.0.N` release; workers finish the job in hand on SIGTERM, while a killed worker can leave that job queued.
 - `.github/workflows/ci.yml` runs on every push and pull request: `gofmt`,
   `go vet`, the tests (with Postgres 17 and Redis 7 as services), a Docker
   build for `linux/amd64` and `linux/arm64`, and a check of the Compose files.

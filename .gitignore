@@ -1,6 +1,7 @@
 # Local build output
 /todo/api/bin/
 /ops/alerts/bin/
+/thumbs/app/bin/
 *.exe
 *.test
 *.out

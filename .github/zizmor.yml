@@ -8,3 +8,4 @@ rules:
       - release.yml
       - todo-dotnet-release.yml
       - ops-release.yml
+      - thumbs-release.yml
