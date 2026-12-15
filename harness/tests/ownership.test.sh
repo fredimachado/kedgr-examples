@@ -1963,9 +1963,9 @@ EOF
   expect_eq "c1_diag_budget: volume still removed" "$before_vol" "$(complete_listing docker volume ls -q | sort)"
 }
 
-# Council-b round 2 F5: Lose the cid file and fail only the child's fallback
-# name+token listing. The child must NOT write cleanup-verified, so the parent
-# reconciles and removes the container, volume, and labeled runner image.
+# Council-b round 2 F5 / F18: Lose the cid file and fail only the child's
+# fallback name+token listing. Parent reconciliation always runs after the
+# child ends and removes the container, volume, and labeled runner image.
 test_c2r2_failed_child_fallback_listing_reconciled_by_parent() {
   local shim="$TEST_DAEMON_DIR/tmp/shim-c2r2-f5"
   local cidpath_file="$TEST_DAEMON_DIR/tmp/c2r2-f5.cidpath"

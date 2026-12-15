@@ -424,33 +424,31 @@ run_cleanup_run() {
   local orig_opts="$-"
   set +e
 
-  if [[ "$is_parent" -eq 1 && -n "$run_dir" && -f "$run_dir/cleanup-verified" ]]; then
-    [[ "$orig_opts" == *e* ]] && set -e
-    return 0
-  fi
-
-  local cid="" ownership_ok=0 cleanup_err=0 diag_err=0
+  local cid="" cleanup_err=0 diag_err=0
   if [[ -n "$run_dir" && -s "$run_dir/cid" ]]; then
-    cid="$(cat "$run_dir/cid")"
-    ownership_ok=1
-  elif [[ -n "$run_id" && -n "$token" ]]; then
-    local found=""
-    if found="$(complete_listing _d_timeout "$HARNESS_PROBE_TIMEOUT" ps -aq --no-trunc \
-      --filter "name=^/${run_id}\$" --filter "label=kedgr-examples.harness.token=${token}")"; then
-      cid="$found"
-      ownership_ok=1
+    cid="$(cat "$run_dir/cid" 2>/dev/null || true)"
+    if [[ ! "$cid" =~ ^[0-9a-f]{64}$ ]]; then
+      cid=""
+    fi
+  fi
+  if [[ -z "$cid" ]]; then
+    if [[ -n "$run_id" && -n "$token" ]]; then
+      local found=""
+      if found="$(complete_listing _d_timeout "$HARNESS_PROBE_TIMEOUT" ps -aq --no-trunc \
+        --filter "name=^/${run_id}\$" --filter "label=kedgr-examples.harness.token=${token}")"; then
+        cid="$found"
+      else
+        printf 'cleanup: failed to list containers for %s (token %s)\n' "$run_id" "$token" >&2
+        cleanup_err=1
+      fi
     else
-      printf 'cleanup: failed to list containers for %s (token %s)\n' "$run_id" "$token" >&2
       cleanup_err=1
     fi
-  else
-    cleanup_err=1
   fi
 
   if [[ -z "$cid" && "$unsettled" -ne 0 ]]; then
     printf 'cleanup: ownership unresolved for %s (token %s) after unsettled create; refusing to remove by name alone\n' \
       "${run_id:-unknown}" "${token:-unknown}" >&2
-    ownership_ok=0
     cleanup_err=1
   fi
 
@@ -532,10 +530,6 @@ run_cleanup_run() {
         done <<< "$vols"
       fi
     fi
-  fi
-
-  if [[ "$ownership_ok" -eq 1 && "$cleanup_err" -eq 0 && -n "$run_dir" && -d "$run_dir" && "$is_parent" -eq 0 ]]; then
-    : > "$run_dir/cleanup-verified" 2>/dev/null || true
   fi
 
   local ret=0
