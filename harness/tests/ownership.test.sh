@@ -55,16 +55,9 @@ prepare_rootfs_bundle() {
     cp -- "$HARNESS_TEST_ROOTFS" "$out/runner/rootfs.tar"
     (cd "$out/runner" && sha256sum rootfs.tar | sed 's/ \*/  /' > rootfs.sha256)
   else
-    local build_tok id
-    build_tok="$(rand_hex 16)"
-    id="$(
-      DOCKER_HOST="$CALLER_HOST" outer_env "$TEST_ROOT/export-env"
-      DOCKER_HOST="$CALLER_HOST" runner_image "" "$build_tok"
-    )"
     (
       DOCKER_HOST="$CALLER_HOST" outer_env "$TEST_ROOT/export-env"
-      runner_rootfs_export "$id" "$out"
-      runner_image_cleanup "$id" "$build_tok"
+      DOCKER_HOST="$CALLER_HOST" runner_build_and_export "$out"
     )
   fi
 }
@@ -129,6 +122,65 @@ test_ssh_wrapper_uses_only_the_run_config() {
   expect_contains "ssh_wrapper: identityfile" "$out" "identityfile $fake_home/.ssh/id_ed25519"
   expect_contains "ssh_wrapper: userknownhostsfile" "$out" "userknownhostsfile $fake_home/.ssh/known_hosts"
   expect_contains "ssh_wrapper: identitiesonly yes" "$out" "identitiesonly yes"
+}
+
+# F15 (round 3): Readiness probes and diagnostic commands in servers.sh get
+# per-call timeouts so a probe that never returns still fails within its limit.
+test_f15_server_readiness_probe_timeout_bounds_stalled_probe() {
+  local shim_a="$TEST_ROOT/shim-f15-info"
+  mkdir -p "$shim_a"
+  cat > "$shim_a/docker" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "exec" && "${3:-}" == "docker" && "${4:-}" == "info" ]]; then
+  sleep 60
+  exit 1
+fi
+exit 0
+EOF
+  chmod +x "$shim_a/docker"
+
+  local t0 elapsed out_a rc_a=0
+  t0=$SECONDS
+  # shellcheck disable=SC2016 # $1 is expanded by inner bash -c
+  out_a="$(
+    timeout -k 2 15 env PATH="$shim_a:$PATH" SERVERS_PROBE_TIMEOUT=1 bash -eu -c '
+      source "$1/lib.sh"
+      source "$1/servers.sh"
+      _server_wait "srv1" 2 "dockerd on srv1" docker exec srv1 docker info
+    ' -- "$HARNESS_DIR" 2>&1
+  )" || rc_a=$?
+  elapsed=$((SECONDS - t0))
+  expect_code "f15_stalled_docker_info: exits 1 (not external timeout)" 1 "$rc_a" "$out_a"
+  expect_code "f15_stalled_docker_info: finished within limit" 1 "$((elapsed < 12 ? 1 : 0))" "elapsed=${elapsed}s"
+  expect_contains "f15_stalled_docker_info: reports readiness timeout" "$out_a" "timed out waiting for dockerd on srv1"
+
+  # Also test _server_systemd_ready + stalled _server_capture_diag commands
+  local shim_b="$TEST_ROOT/shim-f15-all"
+  mkdir -p "$shim_b"
+  cat > "$shim_b/docker" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "exec" ]]; then
+  sleep 60
+  exit 1
+fi
+exit 0
+EOF
+  chmod +x "$shim_b/docker"
+
+  local out_b rc_b=0
+  t0=$SECONDS
+  # shellcheck disable=SC2016 # $1 is expanded by inner bash -c
+  out_b="$(
+    timeout -k 2 20 env PATH="$shim_b:$PATH" SERVERS_PROBE_TIMEOUT=1 bash -eu -c '
+      source "$1/lib.sh"
+      source "$1/servers.sh"
+      _server_wait "srv1" 2 "systemd on srv1" _server_systemd_ready "srv1"
+    ' -- "$HARNESS_DIR" 2>&1
+  )" || rc_b=$?
+  elapsed=$((SECONDS - t0))
+  expect_code "f15_stalled_systemd_and_diag: exits 1 (not external timeout)" 1 "$rc_b" "$out_b"
+  expect_code "f15_stalled_systemd_and_diag: finished within limit" 1 "$((elapsed < 16 ? 1 : 0))" "elapsed=${elapsed}s"
+  expect_contains "f15_stalled_systemd_and_diag: reports readiness timeout" "$out_b" "timed out waiting for systemd on srv1"
 }
 
 # ============================================================================
@@ -555,6 +607,149 @@ EOF
   expect_not_contains "f8_unusable_logs: no misleading saved message" "$out" "Failed run logs saved:"
   expect_eq "f8_unusable_logs: container still removed" "$before_ps" "$after_ps"
   expect_eq "f8_unusable_logs: volume still removed" "$before_vol" "$after_vol"
+}
+
+# F8 (round 3): A scenario that places a FIFO or a symlink to a host sentinel
+# at /logs/runner-dockerd.log (and elsewhere in /logs) must not hang cleanup,
+# must not overwrite the sentinel, and must still remove container and volume.
+test_f8_fifo_and_symlink_in_logs_do_not_hang_or_clobber() {
+  mkdir -p "$SCENARIOS_TMP"
+  local logs_root="$TEST_DAEMON_DIR/tmp/f8-r3-logs"
+  mkdir -p "$logs_root"
+  local -a extra=()
+  [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
+
+  # Case A: world-writable FIFO at /logs/runner-dockerd.log and /logs/extra.fifo
+  cat > "$SCENARIOS_TMP/f8-fifo-fail.sh" <<'EOF'
+#!/usr/bin/env bash
+mkfifo -m 666 /logs/runner-dockerd.log
+mkfifo -m 666 /logs/extra.fifo
+echo "fifo-regular-diag" > /logs/diag.txt
+exit 1
+EOF
+
+  local before_ps before_vol
+  before_ps="$(complete_listing docker ps -aq --no-trunc | sort)"
+  before_vol="$(complete_listing docker volume ls -q | sort)"
+
+  local out_fifo rc_fifo=0
+  out_fifo="$(
+    timeout -k 2 45 env TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_FAILED_LOGS_DIR="$logs_root" \
+      HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" \
+      bash "$HARNESS_DIR/run.sh" "${extra[@]}" f8-fifo-fail 2>&1
+  )" || rc_fifo=$?
+
+  expect_code "f8_fifo: exits 1 without hanging" 1 "$rc_fifo" "$out_fifo"
+  expect_eq "f8_fifo: container removed" "$before_ps" "$(complete_listing docker ps -aq --no-trunc | sort)"
+  expect_eq "f8_fifo: volume removed" "$before_vol" "$(complete_listing docker volume ls -q | sort)"
+
+  local saved_fifo
+  saved_fifo="$(printf '%s\n' "$out_fifo" | sed -n 's/^Failed run logs saved: //p' | tail -n1)"
+  expect_code "f8_fifo: saved dir exists" 1 "$([[ -n "$saved_fifo" && -d "$saved_fifo" ]] && echo 1 || echo 0)" "$out_fifo"
+  if [[ -n "$saved_fifo" && -d "$saved_fifo" ]]; then
+    local perms_fifo
+    perms_fifo="$(stat -c '%a' "$saved_fifo" 2>/dev/null || stat -f '%Lp' "$saved_fifo")"
+    expect_eq "f8_fifo: saved dir is 700" "700" "$perms_fifo"
+    expect_code "f8_fifo: runner-dockerd.log is non-empty regular file" 1 \
+      "$([[ -f "$saved_fifo/runner-dockerd.log" && ! -p "$saved_fifo/runner-dockerd.log" && ! -L "$saved_fifo/runner-dockerd.log" && -s "$saved_fifo/runner-dockerd.log" ]] && echo 1 || echo 0)" \
+      "$(ls -la "$saved_fifo")"
+    expect_eq "f8_fifo: regular diag.txt preserved" "fifo-regular-diag" "$(cat "$saved_fifo/diag.txt" 2>/dev/null || true)"
+    expect_code "f8_fifo: extra.fifo not copied" 1 "$([[ ! -e "$saved_fifo/extra.fifo" && ! -p "$saved_fifo/extra.fifo" ]] && echo 1 || echo 0)" "$(ls -la "$saved_fifo")"
+  fi
+
+  # Case B: symlink at /logs/runner-dockerd.log and /logs/link-diag -> host sentinel
+  local sentinel="$TEST_DAEMON_DIR/tmp/f8-r3-sentinel.txt"
+  printf 'SENTINEL-UNTOUCHED\n' > "$sentinel"
+  cat > "$SCENARIOS_TMP/f8-symlink-fail.sh" <<EOF
+#!/usr/bin/env bash
+ln -s "$sentinel" /logs/runner-dockerd.log
+ln -s "$sentinel" /logs/link-diag
+echo "sym-regular-diag" > /logs/diag.txt
+exit 1
+EOF
+
+  local out_sym rc_sym=0
+  out_sym="$(
+    timeout -k 2 45 env TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_FAILED_LOGS_DIR="$logs_root" \
+      HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" \
+      bash "$HARNESS_DIR/run.sh" "${extra[@]}" f8-symlink-fail 2>&1
+  )" || rc_sym=$?
+
+  expect_code "f8_symlink: exits 1 without hanging" 1 "$rc_sym" "$out_sym"
+  expect_eq "f8_symlink: host sentinel untouched" "SENTINEL-UNTOUCHED" "$(cat "$sentinel")"
+  expect_eq "f8_symlink: container removed" "$before_ps" "$(complete_listing docker ps -aq --no-trunc | sort)"
+  expect_eq "f8_symlink: volume removed" "$before_vol" "$(complete_listing docker volume ls -q | sort)"
+
+  local saved_sym
+  saved_sym="$(printf '%s\n' "$out_sym" | sed -n 's/^Failed run logs saved: //p' | tail -n1)"
+  expect_code "f8_symlink: saved dir exists" 1 "$([[ -n "$saved_sym" && -d "$saved_sym" ]] && echo 1 || echo 0)" "$out_sym"
+  if [[ -n "$saved_sym" && -d "$saved_sym" ]]; then
+    expect_code "f8_symlink: runner-dockerd.log is non-empty regular file" 1 \
+      "$([[ -f "$saved_sym/runner-dockerd.log" && ! -L "$saved_sym/runner-dockerd.log" && -s "$saved_sym/runner-dockerd.log" ]] && echo 1 || echo 0)" \
+      "$(ls -la "$saved_sym")"
+    expect_eq "f8_symlink: regular diag.txt preserved" "sym-regular-diag" "$(cat "$saved_sym/diag.txt" 2>/dev/null || true)"
+    expect_code "f8_symlink: symlink link-diag not copied" 1 "$([[ ! -e "$saved_sym/link-diag" && ! -L "$saved_sym/link-diag" ]] && echo 1 || echo 0)" "$(ls -la "$saved_sym")"
+  fi
+}
+
+# F16 (round 3): runner_build_and_export retains its build token and removes the
+# labeled runner image (--no-prune) on both successful and failed exports so
+# docker images -a is identical before and after.
+test_f16_export_cleans_up_runner_image_on_success_and_failure() {
+  local bundle_arg=""
+  [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && bundle_arg="$BUNDLE_DIR"
+
+  local before_imgs before_ps
+  before_imgs="$(complete_listing docker images -aq --no-trunc | sort)"
+  before_ps="$(complete_listing docker ps -aq --no-trunc | sort)"
+
+  # Case A: successful export
+  local exp_ok="$TEST_DAEMON_DIR/tmp/f16-exp-ok"
+  local out_ok rc_ok=0
+  out_ok="$(
+    bash -euo pipefail -c '
+      source "$1/lib.sh"
+      source "$1/outer.sh"
+      outer_env "$2/f16-ok-env"
+      runner_build_and_export "$3" "$4"
+    ' -- "$HARNESS_DIR" "$TEST_DAEMON_DIR/tmp" "$exp_ok" "$bundle_arg" 2>&1
+  )" || rc_ok=$?
+
+  expect_code "f16_export_ok: exits 0" 0 "$rc_ok" "$out_ok"
+  local chk_out chk_rc=0
+  chk_out="$(cd "$exp_ok/runner" && sha256sum -c rootfs.sha256 2>&1)" || chk_rc=$?
+  expect_code "f16_export_ok: checksum verifies" 0 "$chk_rc" "$chk_out"
+  expect_eq "f16_export_ok: containers unchanged" "$before_ps" "$(complete_listing docker ps -aq --no-trunc | sort)"
+  expect_eq "f16_export_ok: docker images -a identical after export" "$before_imgs" "$(complete_listing docker images -aq --no-trunc | sort)"
+
+  # Case B: failed export (injected docker export error)
+  local shim_exp="$TEST_DAEMON_DIR/tmp/shim-f16-fail"
+  mkdir -p "$shim_exp"
+  cat > "$shim_exp/docker" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "export" ]]; then
+  echo "injected export failure" >&2
+  exit 1
+fi
+exec "$REAL_DOCKER" "\$@"
+EOF
+  chmod +x "$shim_exp/docker"
+
+  local exp_fail="$TEST_DAEMON_DIR/tmp/f16-exp-fail"
+  local out_fail rc_fail=0
+  out_fail="$(
+    PATH="$shim_exp:$PATH" bash -euo pipefail -c '
+      source "$1/lib.sh"
+      source "$1/outer.sh"
+      outer_env "$2/f16-fail-env"
+      runner_build_and_export "$3" "$4"
+    ' -- "$HARNESS_DIR" "$TEST_DAEMON_DIR/tmp" "$exp_fail" "$bundle_arg" 2>&1
+  )" || rc_fail=$?
+
+  expect_code "f16_export_fail: exits non-zero" 1 "$((rc_fail != 0 ? 1 : 0))" "$out_fail"
+  expect_contains "f16_export_fail: reports export error" "$out_fail" "injected export failure"
+  expect_eq "f16_export_fail: containers unchanged" "$before_ps" "$(complete_listing docker ps -aq --no-trunc | sort)"
+  expect_eq "f16_export_fail: docker images -a identical after failed export" "$before_imgs" "$(complete_listing docker images -aq --no-trunc | sort)"
 }
 
 # F5 (round 2): Create client that never returns on its own is bounded by
@@ -1751,6 +1946,7 @@ SCENARIOS_TMP="$TEST_ROOT/scenarios"
 test_run_sh_refuses_an_empty_docker_host
 test_a_forced_run_id_with_two_scenarios_is_refused
 test_ssh_wrapper_uses_only_the_run_config
+test_f15_server_readiness_probe_timeout_bounds_stalled_probe
 
 if ! test_daemon_supported; then
   echo "SKIP: disposable-daemon tests require Linux (Docker Desktop does not support bind-mounted Unix sockets across the VM boundary)"
@@ -1803,6 +1999,8 @@ test_f5_stalled_create_bounds_wait_and_reconciles
 test_f6_scenario_exiting_137_runs_next_scenario
 test_f8_failed_run_preserves_logs_and_prints_path
 test_f8_unusable_failed_logs_dir_still_removes_container_and_volume
+test_f8_fifo_and_symlink_in_logs_do_not_hang_or_clobber
+test_f16_export_cleans_up_runner_image_on_success_and_failure
 test_f14_daemon_stop_traps_and_readiness_timeout
 test_runner_rootfs_export_writes_verified_tar_and_cleans_up
 test_refuses_an_existing_container_name
