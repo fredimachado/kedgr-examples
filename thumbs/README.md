@@ -64,7 +64,7 @@ Why the servers look like this:
 
 ## Run it on your machine
 
-You need Docker with Compose. From the repository root:
+You need Docker with Compose, curl, and jq. From the repository root:
 
 ```bash
 docker compose -f thumbs/compose.dev.yml up --build
@@ -79,8 +79,23 @@ curl -s http://localhost:8080/health
 id=$(curl -fsS -X POST -H 'Content-Type: image/png' \
   --data-binary @harness/scenarios/thumbs-sample.png \
   http://localhost:8080/images | jq -r '.id')
-curl -s "http://localhost:8080/images/$id"
-curl -fsS "http://localhost:8080/images/$id/thumb" -o /tmp/thumb.png
+(
+  deadline=$((SECONDS + 60))
+  while true; do
+    status=$(curl -fsS "http://localhost:8080/images/$id") || exit 1
+    state=$(jq -er '.state' <<<"$status") || exit 1
+    case "$state" in
+      done) break ;;
+      failed) printf '%s\n' "$status" >&2; exit 1 ;;
+    esac
+    if (( SECONDS >= deadline )); then
+      echo "thumbnail job timed out" >&2
+      exit 1
+    fi
+    sleep 1
+  done
+  curl -fsS "http://localhost:8080/images/$id/thumb" -o /tmp/thumb.png
+)
 ```
 
 Stop the stack and remove its volume with
@@ -89,8 +104,15 @@ Stop the stack and remove its volume with
 Run the Go tests from `thumbs/app`:
 
 ```bash
-go test -race ./...                                  # unit tests, no Redis needed
-TEST_REDIS_ADDR=localhost:6379 go test -race ./...   # also the end-to-end worker test
+go test -race ./...  # unit tests, no Redis needed
+
+# Also run the end-to-end worker test against its own disposable Redis.
+(
+  set -e
+  redis=$(docker run -d --rm -p 127.0.0.1::6379 redis:7.4-alpine)
+  trap 'docker rm -f "$redis" >/dev/null' EXIT
+  TEST_REDIS_ADDR=$(docker port "$redis" 6379/tcp) go test -race ./...
+)
 ```
 
 ## Set up two servers
@@ -144,22 +166,34 @@ tailnet (this example leaves `kedgr_address` out so the overlay stays small).
 
 ## Deploy
 
-Deploy Redis first, then `media` (pick a tag from the
-[releases](https://github.com/fredimachado/kedgr-examples/releases) page, such
-as `v1.0.1`):
+Pick two published image versions from the
+[releases](https://github.com/fredimachado/kedgr-examples/releases) page.
+A GitHub release named `thumbs-v1.0.N` publishes image tag `v1.0.N`.
+Use the image tags for `--version`. Set the first version for the initial
+deploy and a newer one for the drain walkthrough:
+
+```bash
+read -r -p 'Initial published image version (v1.0.N): ' first_version
+read -r -p 'Newer published image version (v1.0.N): ' next_version
+```
+
+Deploy Redis first, then `media`:
 
 ```bash
 kedgr deploy redis -e prod
-kedgr deploy media -e prod --version v1.0.1
-kedgr ps -e prod
+kedgr deploy media -e prod --version "$first_version"
+kedgr ps -e prod --json
 ```
 
-`kedgr ps -e prod` shows:
+`kedgr ps -e prod --json` reports placement for each replica:
 
 - `web`: 4 healthy replicas (2 on `web1`, 2 on `web2`)
-- `worker`: 2 running replicas (healthy after 15s uptime)
+- `worker`: 2 running replicas
 - `files`: 1 healthy replica on `web1`
 - `redis`: 1 healthy replica on `web1`
+
+Kedgr checks the worker's 15s uptime during deployment. The worker has no
+Docker health check, so its reported `health` is `none`.
 
 To send a test upload before enabling public ingress, open a temporary SSH
 tunnel with `alpine/socat` on `web1`:
@@ -167,11 +201,11 @@ tunnel with `alpine/socat` on `web1`:
 ```bash
 ssh -L 8080:127.0.0.1:8080 ops@10.0.0.5
 # on web1:
-docker run -d --name thumbs-peek --network thumbs-prod -p 127.0.0.1:8080:8080 \
+sudo docker run -d --name thumbs-peek --network thumbs-prod -p 127.0.0.1:8080:8080 \
   alpine/socat TCP-LISTEN:8080,fork,reuseaddr TCP:media-web:8080
 # on your machine, POST a PNG to http://localhost:8080/images and read back
 # /images/<id> and /images/<id>/thumb; when done, on web1:
-docker rm -f thumbs-peek
+sudo docker rm -f thumbs-peek
 ```
 
 ## Drain and activate during a release
@@ -189,7 +223,7 @@ To maintain `web2` and ship a new release while it is drained:
 kedgr server drain web2 -e prod
 # drained web2; every moved task is ready elsewhere
 
-kedgr deploy media -e prod --version v1.0.2
+kedgr deploy media -e prod --version "$next_version"
 kedgr server activate web2 -e prod
 # activated web2
 ```
@@ -237,8 +271,12 @@ To publish `web` on a public hostname through a Cloudflare Tunnel:
    ```bash
    kedgr config validate -e prod
    kedgr secret set CLOUDFLARE_API_TOKEN -e prod
-   kedgr apply -e prod
+   kedgr ingress apply -e prod
+   kedgr ingress status -e prod
    ```
+
+   `ingress apply` creates or repairs the tunnel, deploys connectors, and publishes routes and DNS records.
+   `ingress status` reports Cloudflare tunnel health, connectors, hostname targets, and DNS records.
 
 ## What was verified and what was not
 
@@ -267,8 +305,9 @@ online and offline from a saved bundle:
 
 Not verified against external services:
 
-- Real Cloudflare Tunnel creation and DNS routing (`ingress.cloudflare` is
-  validated by `kedgr config validate` only).
+- Live Cloudflare `ingress apply` and `ingress status`, including tunnel
+  creation and DNS routing (`ingress.cloudflare` is validated by
+  `kedgr config validate` only).
 - Pulling `ghcr.io/fredimachado/thumbs` from GHCR with a real GitHub token (the
   harness uses a private run registry).
 - Running the `linux/arm64` image (built in CI, not executed on arm64 hardware).
