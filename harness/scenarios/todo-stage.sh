@@ -110,6 +110,7 @@ test_predeploy_order() {
   V2_OP_ID=$(jq -er '.id | select(length > 0)' <<<"$out") || die 'v2 deploy missing operation ID'
   after=$(s3_keys "https://$OPS_ADDR:9000" todo-backups '') || die 'successful-deploy after listing failed'
   pair=$(backup_new_pair "$before" "$after") || die 'v2 hook did not add exactly one complete backup'
+  printf 'v2 hook added exactly one pair: %s\n' "$pair"
   IFS=$'\t' read -r key side_key <<<"$pair"
   [[ "$key" == todo/stage/postgres/command/main-db/* ]] || die 'v2 hook backed up the wrong target'
   side=$(s3_get "https://$OPS_ADDR:9000" todo-backups "$side_key") || die 'hook description GET failed'
@@ -131,11 +132,13 @@ test_state_snapshot() {
   run=$(k_env todo stage state-backup --json) || die 'state backup failed'
   _todo_stage_json 'state backup succeeded' '.status == "succeeded"' "$run"
   key=$(jq -er .key <<<"$run")
+  [[ "$key" == todo/stage/berthy-state/*.db ]] || die 'state snapshot has the wrong prefix or suffix'
   after=$(s3_keys "https://$OPS_ADDR:9000" todo-backups '') || die 'state after listing failed'
   side_key=$(backup_added "$before" "$after" "$key") || die 'state backup did not add exactly one pair'
   side=$(s3_get "https://$OPS_ADDR:9000" todo-backups "$side_key") || die 'state description GET failed'
   id=$(sidecar_check state "$run" "$side" todo stage) || die 'state description invalid'
   _todo_stage_equal 'state snapshot uses saved environment key' "$KEY_ID" "$id"
+  printf 'state backup: %s\n' "$run"
 }
 
 test_peer_move() {
