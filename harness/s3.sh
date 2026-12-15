@@ -161,7 +161,10 @@ _ca_private_dir() {
 ca_make() (
   umask 077
   _ca_private_dir "$1"
-  openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=harness-CA \
+  # OpenSSL 1.1.1 appends -addext to host v3_ca defaults, producing duplicate extensions.
+  printf '[req]\ndistinguished_name=dn\n[dn]\n' > "$1/ca.cnf"
+  openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=harness-CA -config "$1/ca.cnf" \
+    -addext subjectKeyIdentifier=hash \
     -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign \
     -keyout "$1/ca.key" -out "$1/ca.crt" >/dev/null 2>&1
 )

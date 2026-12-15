@@ -94,8 +94,17 @@ test_issued_certificate_verifies_against_the_ca_for_its_ip() {
   HOME="$TEST_ROOT/home"
   mkdir -p "$HOME"
   ca_make "$HOME/ca"
+  printf 'CA file: %s\nIssuing leaf with ca_issue %s fixture 127.0.0.1\n' "$HOME/ca/ca.crt" "$HOME/ca"
   ca_issue "$HOME/ca" fixture 127.0.0.1
-  openssl verify -CAfile "$HOME/ca/ca.crt" "$HOME/ca/server.crt"
+  openssl x509 -in "$HOME/ca/ca.crt" -noout -subject -issuer
+  openssl x509 -in "$HOME/ca/server.crt" -noout -subject -issuer
+  if ! openssl verify -CAfile "$HOME/ca/ca.crt" "$HOME/ca/server.crt"; then
+    openssl x509 -in "$HOME/ca/ca.crt" -noout -text
+    openssl x509 -in "$HOME/ca/server.crt" -noout -text
+    return 1
+  fi
+  # OpenSSL 1.1.1 can append -addext to the host's v3_ca defaults, duplicating it.
+  [[ "$(openssl x509 -in "$HOME/ca/ca.crt" -noout -text | grep -c 'X509v3 Basic Constraints:')" == 1 ]]
   openssl x509 -in "$HOME/ca/server.crt" -noout -checkip 127.0.0.1
   if [[ "$(uname -s)" == Linux ]]; then
     [[ "$(stat -c %a "$HOME/ca/ca.key")" == 600 ]]
