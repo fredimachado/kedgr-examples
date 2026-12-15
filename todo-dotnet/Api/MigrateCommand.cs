@@ -2,6 +2,7 @@ using System.Data;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
+using Microsoft.EntityFrameworkCore.Storage;
 using Npgsql;
 
 internal static class MigrateCommand
@@ -12,7 +13,8 @@ internal static class MigrateCommand
 
     // Npgsql's EF Core migration lock is transaction-scoped (LOCK TABLE "__EFMigrationsHistory")
     // and releases between migrations, letting concurrent migrators race on the second migration.
-    // Hold a session-scoped advisory lock across the full apply or revert (same key as Go's migrator).
+    // Hold a session-scoped advisory lock on the same connection EF migrates through (same key as Go's migrator),
+    // so losing the session ends the lock and the migration together.
     private const long MigrationLockKey = 7_461_209_315L;
 
     internal static async Task<int> RunAsync(
@@ -36,17 +38,13 @@ internal static class MigrateCommand
 
         try
         {
-            var options = new DbContextOptionsBuilder<TodoDbContext>()
-                .UseNpgsql(connectionString)
-                .Options;
-
-            await using var db = new TodoDbContext(options);
             switch (request)
             {
                 case Request.Apply:
+                    await EnsureDatabaseExistsAsync(connectionString, cancellationToken);
                     return await WithMigrationLockAsync(
                         connectionString,
-                        async () =>
+                        async db =>
                         {
                             await db.Database.MigrateAsync(cancellationToken);
                             return 0;
@@ -55,14 +53,17 @@ internal static class MigrateCommand
 
                 case Request.Version:
                     // Kedgr reads stdout and stderr together as the schema state, so write only this line.
-                    var applied = await db.Database.GetAppliedMigrationsAsync(cancellationToken);
-                    await Console.Out.WriteLineAsync(applied.LastOrDefault() ?? EmptySchema);
-                    return 0;
+                    await using (var db = CreateContext(connectionString))
+                    {
+                        var applied = await db.Database.GetAppliedMigrationsAsync(cancellationToken);
+                        await Console.Out.WriteLineAsync(applied.LastOrDefault() ?? EmptySchema);
+                        return 0;
+                    }
 
                 case Request.DownTo(var target):
                     return await WithMigrationLockAsync(
                         connectionString,
-                        () => DownToAsync(db, target, cancellationToken),
+                        db => DownToAsync(db, target, cancellationToken),
                         cancellationToken);
 
                 default:
@@ -74,6 +75,32 @@ internal static class MigrateCommand
             // Never echo the connection string; report the failure class only.
             await Console.Error.WriteLineAsync($"Migration failed: {ex.GetType().Name}: {ex.Message}");
             return 1;
+        }
+    }
+
+    private static TodoDbContext CreateContext(string connectionString) =>
+        new(new DbContextOptionsBuilder<TodoDbContext>()
+            .UseNpgsql(connectionString)
+            .Options);
+
+    private static async Task EnsureDatabaseExistsAsync(
+        string connectionString,
+        CancellationToken cancellationToken)
+    {
+        await using var db = CreateContext(connectionString);
+        var creator = db.GetService<IRelationalDatabaseCreator>();
+        if (await creator.ExistsAsync(cancellationToken))
+        {
+            return;
+        }
+
+        try
+        {
+            await creator.CreateAsync(cancellationToken);
+        }
+        catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.DuplicateDatabase)
+        {
+            // Another concurrent migrator created the database between ExistsAsync and CreateAsync.
         }
     }
 
@@ -121,17 +148,17 @@ internal static class MigrateCommand
 
     private static async Task<int> WithMigrationLockAsync(
         string connectionString,
-        Func<Task<int>> action,
+        Func<TodoDbContext, Task<int>> action,
         CancellationToken cancellationToken)
     {
         var lockBuilder = new NpgsqlConnectionStringBuilder(connectionString)
         {
             Pooling = false,
         };
-        await using var lockConnection = new NpgsqlConnection(lockBuilder.ConnectionString);
-        await lockConnection.OpenAsync(cancellationToken);
+        await using var connection = new NpgsqlConnection(lockBuilder.ConnectionString);
+        await connection.OpenAsync(cancellationToken);
 
-        await using (var lockCommand = new NpgsqlCommand("SELECT pg_advisory_lock(@key)", lockConnection))
+        await using (var lockCommand = new NpgsqlCommand("SELECT pg_advisory_lock(@key)", connection))
         {
             lockCommand.Parameters.AddWithValue("key", MigrationLockKey);
             await lockCommand.ExecuteNonQueryAsync(cancellationToken);
@@ -139,15 +166,19 @@ internal static class MigrateCommand
 
         try
         {
-            return await action();
+            var options = new DbContextOptionsBuilder<TodoDbContext>()
+                .UseNpgsql(connection)
+                .Options;
+            await using var db = new TodoDbContext(options);
+            return await action(db);
         }
         finally
         {
-            if (lockConnection.State == ConnectionState.Open)
+            if (connection.State == ConnectionState.Open)
             {
                 try
                 {
-                    await using var unlockCommand = new NpgsqlCommand("SELECT pg_advisory_unlock(@key)", lockConnection);
+                    await using var unlockCommand = new NpgsqlCommand("SELECT pg_advisory_unlock(@key)", connection);
                     unlockCommand.Parameters.AddWithValue("key", MigrationLockKey);
                     await unlockCommand.ExecuteNonQueryAsync(CancellationToken.None);
                 }

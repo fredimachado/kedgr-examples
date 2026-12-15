@@ -92,6 +92,51 @@ public sealed class SchemaTests
     }
 
     [Fact]
+    public async Task ConcurrentMigratorsCreateOneDatabase()
+    {
+        await using var database = IsolatedDatabase.Uncreated(_services.PostgresConnectionString);
+
+        var runs = Enumerable.Range(0, 4)
+            .Select(_ => MigrateProcess.RunAsync(database.ConnectionString))
+            .ToArray();
+        var results = await Task.WhenAll(runs);
+
+        Assert.All(results, r => Assert.Equal(0, r.ExitCode));
+
+        await using (var admin = new NpgsqlConnection(_services.PostgresConnectionString))
+        {
+            await admin.OpenAsync();
+            await using var dbCount = new NpgsqlCommand(
+                "SELECT COUNT(*) FROM pg_database WHERE datname = @name",
+                admin);
+            dbCount.Parameters.AddWithValue("name", database.DatabaseName);
+            Assert.Equal(1L, (long)(await dbCount.ExecuteScalarAsync())!);
+        }
+
+        await using var conn = new NpgsqlConnection(database.ConnectionString);
+        await conn.OpenAsync();
+
+        await using (var history = new NpgsqlCommand(
+            """
+            SELECT COUNT(*) FROM "__EFMigrationsHistory"
+            """,
+            conn))
+        {
+            Assert.Equal(2L, (long)(await history.ExecuteScalarAsync())!);
+        }
+
+        await using (var index = new NpgsqlCommand(
+            """
+            SELECT COUNT(*) FROM pg_indexes
+            WHERE schemaname = 'public' AND tablename = 'todos' AND indexname = 'todos_done_updated_at_idx'
+            """,
+            conn))
+        {
+            Assert.Equal(1L, (long)(await index.ExecuteScalarAsync())!);
+        }
+    }
+
+    [Fact]
     public async Task DatabaseEnforcesTitleLength()
     {
         await using var database = await IsolatedDatabase.CreateAsync(_services.PostgresConnectionString);
@@ -223,7 +268,19 @@ internal sealed class IsolatedDatabase : IAsyncDisposable
         ConnectionString = connectionString;
     }
 
+    public string DatabaseName => _databaseName;
+
     public string ConnectionString { get; }
+
+    public static IsolatedDatabase Uncreated(string adminConnectionString)
+    {
+        var name = "todo_" + Guid.NewGuid().ToString("N");
+        var builder = new NpgsqlConnectionStringBuilder(adminConnectionString)
+        {
+            Database = name,
+        };
+        return new IsolatedDatabase(adminConnectionString, name, builder.ConnectionString);
+    }
 
     public static async Task<IsolatedDatabase> CreateAsync(string adminConnectionString)
     {

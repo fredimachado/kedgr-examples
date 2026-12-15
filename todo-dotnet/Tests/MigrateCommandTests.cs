@@ -43,6 +43,49 @@ public sealed class MigrateCommandTests
     }
 
     [Fact]
+    public async Task VersionOnAMissingDatabasePrintsNoneAndCreatesNothing()
+    {
+        await using var database = IsolatedDatabase.Uncreated(_services.PostgresConnectionString);
+
+        var result = await MigrateProcess.RunAsync(database.ConnectionString, ["version"]);
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.Equal("none" + Environment.NewLine, result.StdOut);
+        Assert.Equal("", result.StdErr);
+
+        await using var admin = new NpgsqlConnection(_services.PostgresConnectionString);
+        await admin.OpenAsync();
+        await using var check = new NpgsqlCommand(
+            "SELECT COUNT(*) FROM pg_database WHERE datname = @name",
+            admin);
+        check.Parameters.AddWithValue("name", database.DatabaseName);
+        Assert.Equal(0L, (long)(await check.ExecuteScalarAsync())!);
+    }
+
+    [Fact]
+    public async Task MigrateCreatesAMissingDatabase()
+    {
+        await using var database = IsolatedDatabase.Uncreated(_services.PostgresConnectionString);
+
+        var migrate = await MigrateProcess.RunAsync(database.ConnectionString);
+
+        Assert.Equal(0, migrate.ExitCode);
+        Assert.Equal("", migrate.StdErr);
+
+        var version = await MigrateProcess.RunAsync(database.ConnectionString, ["version"]);
+        Assert.Equal(0, version.ExitCode);
+        Assert.Equal(GetKnownMigrations().Last() + Environment.NewLine, version.StdOut);
+        Assert.Equal("", version.StdErr);
+
+        await using var conn = new NpgsqlConnection(database.ConnectionString);
+        await conn.OpenAsync();
+        await using var history = new NpgsqlCommand(
+            """SELECT COUNT(*) FROM "__EFMigrationsHistory" """,
+            conn);
+        Assert.Equal(2L, (long)(await history.ExecuteScalarAsync())!);
+    }
+
+    [Fact]
     public async Task VersionPrintsTheLastAppliedMigration()
     {
         await using var database = await IsolatedDatabase.CreateAsync(_services.PostgresConnectionString);
