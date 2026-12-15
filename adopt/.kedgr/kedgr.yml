@@ -1,0 +1,40 @@
+# Base manifest for adopting an existing Swarm stack and Compose project.
+# The existing passwords are not declared under secrets: (which requires
+# generate:); store them with `kedgr secret set` before adopting.
+project: tasks
+min_version: 2.0.0
+network: tasks_net
+
+registries:
+  ghcr.io:
+    username: fredimachado
+    password_secret: GHCR_TOKEN
+
+apps:
+  api:
+    kind: image
+    image: ghcr.io/fredimachado/todo-api
+    depends_on: [data]
+    roles:
+      web:
+        service: tasks_api          # the name docker stack deploy gave it
+        port: 8080
+    env:
+      plain:
+        DB_HOST: tasks-db
+        DB_PORT: "5432"
+        DB_NAME: tasks
+        DB_USER: tasks
+        REDIS_HOST: tasks-redis
+        LOG_LEVEL: info
+      secret:
+        - POSTGRES_PASSWORD
+        - REDIS_PASSWORD
+
+  data:
+    kind: compose
+    file: deploy/data.yml
+    project_name: tasksdata         # the Compose project that already runs
+    stateful: true
+    env:
+      secret: [POSTGRES_PASSWORD, REDIS_PASSWORD]

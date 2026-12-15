@@ -1,0 +1,5 @@
+# Replace tasks1 with the server that already runs the stack and Compose project.
+servers:
+  tasks1:
+    ssh: ops@10.0.0.9
+    address: 10.0.0.9
