@@ -159,12 +159,14 @@ test_digest_evidence() {
   valid="$REG/fredimachado/todo-api@sha256:$(printf '%064d' 0)"
   _todo_stage_image 'valid full digest' "$valid" "$valid"
   for bad in '' null "$REG/fredimachado/todo-api:v1" "$REG/fredimachado/todo-api@sha256:abc"; do
-    for pair in release replica; do
+    for pair in release replica both; do
       rc=0
       if [[ "$pair" == release ]]; then
         out=$(_todo_stage_image 'bad release' "$bad" "$valid" 2>&1) || rc=$?
-      else
+      elif [[ "$pair" == replica ]]; then
         out=$(_todo_stage_image 'bad replica' "$valid" "$bad" 2>&1) || rc=$?
+      else
+        out=$(_todo_stage_image 'matching bad references' "$bad" "$bad" 2>&1) || rc=$?
       fi
       expect_code "TS1-4: rejects malformed $pair reference '$bad'" 1 "$((rc != 0))" "$out"
     done
