@@ -115,7 +115,7 @@ _todo_stage_telemetry_record() {
       }
     }
     /^LogRecord #[0-9]+/ {if(active) check_record(); active=1; rec=$0 "\n"; next}
-    /^(ResourceLog|ScopeLogs|ResourceMetrics|ScopeMetrics)/ {
+    /(^|[[:space:]]info[[:space:]]+)(ResourceLog|ScopeLogs|ResourceMetrics|ScopeMetrics) #[0-9]+/ {
       if(active) check_record(); active=0; rec=""; next
     }
     active {rec=rec $0 "\n"}

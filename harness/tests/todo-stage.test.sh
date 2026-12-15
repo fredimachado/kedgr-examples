@@ -110,11 +110,12 @@ test_telemetry_requires_one_complete_record() {
   fi
   local valid fault logs rc
   valid=$'LogRecord #0\nkedgr.operation.id: Str(op-v2)\nkedgr.project: Str(todo)\nkedgr.environment: Str(stage)\nkedgr.app: Str(api)\nkedgr.operation.kind: Str(deploy)\nkedgr.operation.state: Str(succeeded)\n'
-  for fault in none split metrics wrong-state; do
+  for fault in none split metrics timestamped-metrics wrong-state; do
     logs=$valid
     case "$fault" in
       split) logs=${valid/kedgr.project:/$'LogRecord #1\nkedgr.project:'} ;;
       metrics) logs=${valid/kedgr.project:/$'ResourceMetrics #0\nkedgr.project:'} ;;
+      timestamped-metrics) logs=${valid/kedgr.project:/$'2026-12-15T17:14:25.547Z\tinfo\tResourceMetrics #0\nkedgr.project:'} ;;
       wrong-state) logs=${valid/succeeded/failed} ;;
     esac
     rc=0
