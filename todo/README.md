@@ -281,8 +281,8 @@ dump-volume backup, encrypted agent state snapshots, probes, webhook alerts,
 peer monitoring and OTLP export. The API's pre-deploy backup runs before its
 migrations; the base post-deploy warm-cache hook stays in place.
 
-Use an admin token for setup and restores. Start at the repository root with
-Kedgr v3.0.0, `jq`, SSH access to both servers, and the shared `S3_KEY`,
+Setup saves an admin token; restores require it. Start at the repository root
+with Kedgr v3.0.0, `jq`, SSH access to both servers, and the shared `S3_KEY`,
 `S3_SECRET` and `HOOK_TOKEN` values from the ops walkthrough available in your
 shell. Load saved values from your password manager rather than typing them
 into shell history. The commands below use shell builtins and stdin to pass
