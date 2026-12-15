@@ -2,8 +2,8 @@
 # Replace dev1 with your own server.
 servers:
   dev1:
-    ssh: ubuntu@192.168.0.170
-    address: 192.168.0.170
+    ssh: ubuntu@192.168.50.5
+    address: 192.168.50.5
 
 apps:
   api:
