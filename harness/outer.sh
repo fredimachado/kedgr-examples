@@ -168,6 +168,35 @@ runner_rootfs_export() {
   )
 }
 
+# Build a uniquely labeled runner image, export its rootfs into DIR, and remove
+# that labeled image afterward (on both success and failure) via
+# runner_image_cleanup (F16).
+runner_build_and_export() {
+  local dir="$1" bundle_dir="${2:-}"
+  (
+    set -euo pipefail
+    local build_tok="" export_img_id=""
+    # shellcheck disable=SC2329 # invoked by EXIT trap
+    _build_export_cleanup() {
+      local st=$?
+      set +e
+      trap '' INT TERM
+      trap - EXIT
+      if [[ -n "$export_img_id" && -n "$build_tok" ]]; then
+        runner_image_cleanup "$export_img_id" "$build_tok" || st=1
+      fi
+      exit "$st"
+    }
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap _build_export_cleanup EXIT
+
+    build_tok="$(rand_hex 16)"
+    export_img_id="$(runner_image "$bundle_dir" "$build_tok")"
+    runner_rootfs_export "$export_img_id" "$dir"
+  )
+}
+
 # shellcheck disable=SC2329 # invoked by INT/TERM traps inside scenario child
 _on_child_signal() {
   CHILD_CANCELLED=1
@@ -280,24 +309,14 @@ run_claim() {
 }
 
 # Best-effort diagnostic preservation under set +e: never aborts cleanup,
-# reports every step failure, and prints the saved path only if copy succeeded (F8).
+# captures host-side daemon logs directly into a fresh host-private (0700)
+# directory outside the scenario-writable /logs mount, copies only regular
+# non-symlink files from /logs, reports every step failure, and prints the
+# saved path only if the copy succeeded (F8).
 _preserve_failed_logs() {
   local cid="${1:-}"
-  local orig_opts="$-" had_err=0
+  local orig_opts="$-" had_err=0 copy_err=0
   set +e
-
-  if [[ -z "${RUN_DIR:-}" || ! -d "$RUN_DIR/logs" ]]; then
-    echo "harness: failed to save logs: run logs directory is missing" >&2
-    [[ "$orig_opts" == *e* ]] && set -e
-    return 1
-  fi
-
-  if [[ -n "$cid" ]]; then
-    if ! _d_timeout "$HARNESS_PROBE_TIMEOUT" logs "$cid" > "$RUN_DIR/logs/runner-dockerd.log" 2>&1; then
-      printf 'harness: failed to capture runner docker logs for %s\n' "$cid" >&2
-      had_err=1
-    fi
-  fi
 
   local base="${HARNESS_FAILED_LOGS_DIR:-${TMPDIR:-/tmp}}"
   if ! mkdir -p "$base"; then
@@ -318,13 +337,31 @@ _preserve_failed_logs() {
     had_err=1
   fi
 
-  if ! cp -r "$RUN_DIR/logs/." "$saved/"; then
-    printf 'harness: failed to save logs: copy into %s failed\n' "$saved" >&2
-    [[ "$orig_opts" == *e* ]] && set -e
-    return 1
+  if [[ -n "$cid" ]]; then
+    if ! _d_timeout "$HARNESS_PROBE_TIMEOUT" logs "$cid" > "$saved/runner-dockerd.log" 2>&1; then
+      printf 'harness: failed to capture runner docker logs for %s\n' "$cid" >&2
+      had_err=1
+    fi
   fi
 
-  printf 'Failed run logs saved: %s\n' "$saved" >&2
+  if [[ -n "${RUN_DIR:-}" && -d "$RUN_DIR/logs" && ! -L "$RUN_DIR/logs" ]]; then
+    local src rel dst
+    while IFS= read -r -d '' src; do
+      [[ -L "$src" || ! -f "$src" ]] && continue
+      rel="${src#"$RUN_DIR/logs/"}"
+      [[ "$rel" == "runner-dockerd.log" ]] && continue
+      dst="$saved/$rel"
+      if ! mkdir -p "$(dirname "$dst")" || ! timeout -k 2 "$HARNESS_PROBE_TIMEOUT" cp -P -- "$src" "$dst"; then
+        printf 'harness: failed to save logs: copy of %s failed\n' "$rel" >&2
+        copy_err=1
+        had_err=1
+      fi
+    done < <(find -P "$RUN_DIR/logs" -type f -print0 2>/dev/null)
+  fi
+
+  if [[ "$copy_err" -eq 0 ]]; then
+    printf 'Failed run logs saved: %s\n' "$saved" >&2
+  fi
   [[ "$orig_opts" == *e* ]] && set -e
   return "$had_err"
 }

@@ -260,10 +260,16 @@ test_daemon_start() {
   TEST_DAEMON_HOST="unix://$sock"
 
   # Use wait_until_ok (returns failure instead of calling die) so diagnostics and
-  # cleanup actually run on readiness timeout (F14).
-  if ! wait_until_ok "${TEST_DAEMON_READY_TIMEOUT:-60}" \
+  # cleanup actually run on readiness timeout (F14), with per-probe timeout capped
+  # to the readiness budget (F15).
+  local ready_limit="${TEST_DAEMON_READY_TIMEOUT:-60}"
+  local ready_probe="$HARNESS_PROBE_TIMEOUT"
+  if (( ready_limit < ready_probe )); then
+    ready_probe="$ready_limit"
+  fi
+  if ! wait_until_ok "$ready_limit" \
     env DOCKER_HOST="$TEST_DAEMON_HOST" DOCKER_CONFIG="$TEST_DAEMON_CALLER_CFG" \
-      timeout -k 2 "$HARNESS_PROBE_TIMEOUT" docker info >/dev/null 2>&1; then
+      timeout -k 2 "$ready_probe" docker info >/dev/null 2>&1; then
     printf 'test_daemon_start: timed out waiting for disposable daemon socket (%ss)\n' \
       "${TEST_DAEMON_READY_TIMEOUT:-60}" >&2
     env DOCKER_HOST="$TEST_DAEMON_CALLER_HOST" DOCKER_CONFIG="$TEST_DAEMON_CALLER_CFG" \

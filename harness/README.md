@@ -26,17 +26,22 @@ machine.
   inspects the image label and removes only its own image with
   `docker rmi --no-prune` (never `--force`), failing non-zero if inspection or
   removal fails.
-- **Bounded waits.** Every host-side Docker client call and readiness loop is
+- **Bounded waits.** Host-side create, settle, probe, cleanup, and readiness
+  calls plus fixture server readiness probes and diagnostics are individually
   bounded by elapsed time (`HARNESS_CREATE_TIMEOUT=120`,
   `HARNESS_SETTLE_TIMEOUT=30`, `HARNESS_PROBE_TIMEOUT=10`,
   `HARNESS_RM_TIMEOUT=60`, `HARNESS_DOCKERD_TIMEOUT=60`,
-  `HARNESS_CHILD_CLEANUP_TIMEOUT=90`).
+  `HARNESS_CHILD_CLEANUP_TIMEOUT=90`, `SERVERS_PROBE_TIMEOUT=10`). Image builds,
+  rootfs export, and scenario execution stay unbounded and are covered by the CI
+  job `timeout-minutes`.
 - **Failed-run diagnostics.** When a run fails (without `--keep`), `run_cleanup`
-  collects the runner's `docker logs` and `/logs` on a best-effort basis into a
-  private (`0700`) directory under `HARNESS_FAILED_LOGS_DIR` (default
-  `${TMPDIR:-/tmp}`), printing `Failed run logs saved: <path>` only if the copy
-  succeeded. Diagnostic failures are reported and never block container or
-  volume removal. Passing runs leave no log directory behind.
+  creates a fresh host-private (`0700`) directory under `HARNESS_FAILED_LOGS_DIR`
+  (default `${TMPDIR:-/tmp}`), captures the runner's `docker logs` directly into
+  that host-private directory outside the scenario-writable `/logs` mount, and
+  copies only regular non-symlink files from `/logs`. It prints
+  `Failed run logs saved: <path>` only if the copy succeeded. Diagnostic
+  failures are reported and never block container or volume removal. Passing
+  runs leave no log directory behind.
 - **Private Docker client config and builder fallback.** `outer_env` requires
   `DOCKER_HOST` to be set (it never reads contexts from `~/.docker/config.json`)
   and points `DOCKER_CONFIG` and `HOME` at empty per-run directories. When
@@ -82,13 +87,14 @@ DOCKER_HOST=npipe:////./pipe/dockerDesktopLinuxEngine bash -eu -c '
   tmp=$(mktemp -d)
   trap "rm -rf -- \"$tmp\"" EXIT
   outer_env "$tmp"
-  id=$(runner_image)
-  runner_rootfs_export "$id" /path/to/bundle
+  runner_build_and_export /path/to/bundle
 '
 ```
 
-This creates `/path/to/bundle/runner/rootfs.tar` and `rootfs.sha256` from a
-created, never-started container and removes that container by ID.
+This builds a uniquely labeled runner image, creates
+`/path/to/bundle/runner/rootfs.tar` and `rootfs.sha256` from a created,
+never-started container, removes that container by ID, and removes the labeled
+runner image (`docker rmi --no-prune`) whether the export succeeds or fails.
 
 ## Running the tests
 

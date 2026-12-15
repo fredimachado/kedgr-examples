@@ -5,6 +5,13 @@ SERVERS_NETWORK="${SERVERS_NETWORK:-servers}"
 SERVERS_SUBNET="${SERVERS_SUBNET:-172.26.0.0/24}"
 HARNESS_HOME="${HARNESS_HOME:-/harness/home}"
 HARNESS_SERVER_IMAGE="${HARNESS_SERVER_IMAGE:-kx-server:local}"
+SERVERS_PROBE_TIMEOUT="${SERVERS_PROBE_TIMEOUT:-${HARNESS_PROBE_TIMEOUT:-10}}"
+
+_server_timeout() {
+  local secs="$1"
+  shift
+  timeout -k 2 "$secs" "$@"
+}
 
 ssh_home_init() {
   mkdir -p "$HARNESS_HOME/.ssh" "$HARNESS_HOME/bin"
@@ -60,23 +67,25 @@ _servers_ensure_image() {
 
 _server_systemd_ready() {
   local name="$1" st
-  st="$(d exec "$name" systemctl is-system-running 2>/dev/null || true)"
+  local lim="${_SERVER_PROBE_LIMIT:-$SERVERS_PROBE_TIMEOUT}"
+  st="$(_server_timeout "$lim" docker exec "$name" systemctl is-system-running 2>/dev/null || true)"
   [[ "$st" == "running" || "$st" == "degraded" ]]
 }
 
 _server_capture_diag() {
   local name="$1" reason="$2"
   local diag_file="/logs/server-${name}-diag.log"
+  local lim="$SERVERS_PROBE_TIMEOUT"
   {
     printf '=== server %s readiness timeout: %s ===\n' "$name" "$reason"
     printf '--- systemctl is-system-running ---\n'
-    d exec "$name" systemctl is-system-running 2>&1 || true
+    _server_timeout "$lim" docker exec "$name" systemctl is-system-running 2>&1 || true
     printf '--- systemctl --failed ---\n'
-    d exec "$name" systemctl --failed --no-legend --plain 2>&1 || true
+    _server_timeout "$lim" docker exec "$name" systemctl --failed --no-legend --plain 2>&1 || true
     printf '--- journalctl -u docker ---\n'
-    d exec "$name" journalctl -u docker --no-pager -n 40 2>&1 || true
+    _server_timeout "$lim" docker exec "$name" journalctl -u docker --no-pager -n 40 2>&1 || true
     printf '--- journalctl -u ssh ---\n'
-    d exec "$name" journalctl -u ssh --no-pager -n 40 2>&1 || true
+    _server_timeout "$lim" docker exec "$name" journalctl -u ssh --no-pager -n 40 2>&1 || true
   } > "$diag_file" 2>&1 || true
   cat "$diag_file" >&2 || true
 }
@@ -84,10 +93,29 @@ _server_capture_diag() {
 _server_wait() {
   local name="$1" limit="$2" what="$3"
   shift 3
+  if [[ "${1:-}" == "d" ]]; then
+    shift
+    set -- docker "$@"
+  fi
   local deadline=$((SECONDS + limit))
+  local rem probe_t
   while true; do
-    if "$@" >/dev/null 2>&1; then
-      return 0
+    rem=$((deadline - SECONDS))
+    if (( rem <= 0 )); then
+      break
+    fi
+    probe_t="$SERVERS_PROBE_TIMEOUT"
+    if (( rem < probe_t )); then
+      probe_t="$rem"
+    fi
+    if declare -F "$1" >/dev/null 2>&1; then
+      if _SERVER_PROBE_LIMIT="$probe_t" "$@" >/dev/null 2>&1; then
+        return 0
+      fi
+    else
+      if _server_timeout "$probe_t" "$@" >/dev/null 2>&1; then
+        return 0
+      fi
     fi
     if (( SECONDS >= deadline )); then
       break
@@ -121,7 +149,7 @@ server_start() {
     "$HARNESS_SERVER_IMAGE" >/dev/null
 
   _server_wait "$name" 90 "systemd on $name" _server_systemd_ready "$name"
-  _server_wait "$name" 60 "dockerd on $name" d exec "$name" docker info
+  _server_wait "$name" 60 "dockerd on $name" docker exec "$name" docker info
 
   local pub
   pub="$(cat "$HARNESS_HOME/.ssh/id_ed25519.pub")"
