@@ -20,11 +20,14 @@ peer_fixture() {
   printf '{"projects":{"todo":{"environments":{"stage":{"url":"http://%s:7710"}}}}}' "$1" > "$KEDGR_CONFIG"
   : > "$TEST_ROOT/calls"
   : > "$TEST_ROOT/stored"
+  KEDGR="$TEST_ROOT/kedgr"
+  printf '#!/bin/sh\nprintf '\''[{"name":"peer:todo","state":"ok"}]'\''\n' > "$KEDGR"
+  chmod +x "$KEDGR"
 }
 
 # Stateful command doubles keep stored settings separate from the staged file.
 stage_manifest() {
-  local rule="${@: -1}" url
+  local rule="${!#}" url
   url=$(sed -n 's/.*todo: "\(http:[^"]*\)".*/\1/p' <<<"$rule")
   [[ -n "$url" ]] || return 1
   printf '%s' "$url" > "$OPS_DIR/peer"
@@ -51,15 +54,14 @@ k_man() {
 server_ssh() {
   printf 'ssh %s\n' "$*" >> "$TEST_ROOT/calls"
   if [[ "$*" == *getent* ]]; then
-    [[ "${FAULT:-}" != dns ]] || { printf '172.26.0.99 STREAM wrong\n'; return; }
+    [[ "${FAULT:-}" != dns || "$*" != *stage1* ]] || { printf '172.26.0.99 STREAM wrong\n'; return; }
     printf '%s STREAM fixture\n' "$(jq -r '.projects.todo.environments.stage.url | capture("http://(?<h>[^:]+):").h' "$KEDGR_CONFIG")"
   else
     [[ "${FAULT:-}" != health ]] || return 7
-    [[ "${FAULT:-}" != after-health || ! -s "$TEST_ROOT/stored" ]] || return 7
+    [[ "${FAULT:-}" != after-health ]] || ! grep -q '^apply ' "$TEST_ROOT/calls" || return 7
     printf '{"ok":true}'
   fi
 }
-k_env() { printf '[{"name":"peer:todo","state":"ok"}]'; }
 
 test_ops_watch_todo_changes_address() {
   if ! declare -F ops_watch_todo >/dev/null; then

@@ -1,0 +1,11 @@
+# Images for the todo-dev scenario.
+build todo/api fredimachado/todo-api:v1 VERSION=v1
+pull postgres:17.2-alpine@sha256:7e5df973a74872482e320dcbdeb055e178d6f42de0558b083892c50cda833c96 library/postgres:17.2-alpine
+pull redis:7.4-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe library/redis:7.4-alpine
+pull alpine/socat:latest@sha256:2443f596b9f49110a2c7de7d55cf64f5398caa1943b9552ff11469afab3137ed alpine/socat:latest
+# Images for the ops scenario.
+build ops/alerts fredimachado/ops-alerts:v1.0.1 VERSION=v1.0.1
+# Exact S3 pull line from harness/fixture.images (H3).
+pull versity/versitygw:v1.12.0@sha256:6c597c8e9f7aa4ea25ebc1c414349949d1b385a08eac84705e1ec2a876bb8158 versity/versitygw:v1.12.0
+pull otel/opentelemetry-collector:0.167.0@sha256:5aa3a4501ec3748a48ec7bc1558ce8803d8250f3f859cd8fbc789f3f771dac83 otel/opentelemetry-collector:0.167.0
+build todo/api fredimachado/todo-api:v2 VERSION=v2
