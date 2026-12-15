@@ -62,21 +62,60 @@ s3_make_bucket() {
 }
 
 _s3_parse_keys() {
-  # Deliberately accept only plain XML text keys. Escaped or malformed XML fails
-  # closed; unsupported keys must never turn a failed listing into an empty one.
-  local xml keys count declared
-  xml="$(cat)"
-  [[ "$xml" == *'<ListBucketResult'* && "$xml" == *'</ListBucketResult>'* ]] || die 's3_keys: unreadable listing'
-  [[ "$(grep -o '<IsTruncated>[^<]*</IsTruncated>' <<< "$xml")" == '<IsTruncated>false</IsTruncated>' ]] \
-    || die 's3_keys: truncated or unreadable listing'
-  count="$(grep -o '<Contents>' <<< "$xml" | wc -l)" || true
-  declared="$(sed -n 's/.*<KeyCount>\([0-9][0-9]*\)<\/KeyCount>.*/\1/p' <<< "$xml")"
-  [[ "$declared" =~ ^[0-9]+$ && "$declared" -eq "$count" ]] || die 's3_keys: unreadable KeyCount'
-  keys="$(grep -oE '<Key>[^<&[:cntrl:]]+</Key>' <<< "$xml" || true)"
-  local found=0
-  [[ -n "$keys" ]] && found="$(wc -l <<< "$keys")"
-  [[ "$found" -eq "$count" ]] || die 's3_keys: unreadable Key'
-  [[ -z "$keys" ]] || sed -E 's@</?Key>@@g' <<< "$keys"
+  # Check nesting and one plain-text Key per complete Contents record. Buffer
+  # every key until the whole listing validates, so malformed XML emits nothing.
+  awk '
+    BEGIN { RS="<" }
+    function invalid() { bad=1; exit 1 }
+    {
+      end=index($0, ">");
+      if (!end) { if ($0 !~ /^[[:space:]]*$/) invalid(); next }
+      tag=substr($0, 1, end-1); value=substr($0, end+1)
+      if (tag ~ /^\?xml[[:space:]]/ && !root && !depth) next
+      if (depth && stack[depth] == "Key" && tag != "/Key") invalid()
+      if (tag ~ /^\//) {
+        name=substr(tag, 2)
+        if (!depth || stack[depth] != name) invalid()
+        if (name == "Contents") {
+          if (key_count != 1) invalid()
+          keys[++records]=key
+        }
+        if (name == "ListBucketResult") closed=1
+        delete stack[depth]; depth--
+      } else {
+        name=tag; sub(/[[:space:]\/].*$/, "", name)
+        if (name !~ /^[[:alpha:]_][[:alnum:]_.:-]*$/) invalid()
+        single=(tag ~ /\/$/)
+        if (!depth) {
+          if (root || name != "ListBucketResult" || single) invalid()
+          root=1
+        }
+        stack[++depth]=name
+        if (name == "Contents") {
+          if (depth != 2 || single || tag != name) invalid()
+          key_count=0; key=""
+        }
+        if (name == "Key") {
+          if (depth != 3 || stack[2] != "Contents" || single || tag != name || key_count++) invalid()
+          if (value == "" || value ~ /[&[:cntrl:]]/) invalid()
+          key=value
+        }
+        if (name == "KeyCount") {
+          if (depth != 2 || declared_seen++ || value !~ /^[0-9]+$/) invalid()
+          declared=value+0
+        }
+        if (name == "IsTruncated") {
+          if (depth != 2 || truncated_seen++ || value != "false") invalid()
+        }
+        if (single) { delete stack[depth]; depth-- }
+      }
+      if ((!depth || stack[depth] == "Contents" || stack[depth] == "ListBucketResult") && value !~ /^[[:space:]]*$/) invalid()
+    }
+    END {
+      if (bad || depth || !closed || declared_seen != 1 || truncated_seen != 1 || records != declared) exit 1
+      for (i=1; i<=records; i++) print keys[i]
+    }
+  ' || die 's3_keys: unreadable or truncated listing'
 }
 
 s3_keys() {
