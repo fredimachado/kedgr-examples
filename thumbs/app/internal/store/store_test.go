@@ -17,22 +17,14 @@ const id = "0123456789abcdef0123456789abcdef"
 
 func assertEmpty(t *testing.T, root string) {
 	t.Helper()
-	if err := filepathWalk(root, func(entry fs.DirEntry) {
-		if !entry.IsDir() {
-			t.Errorf("unexpected file: %s", entry.Name())
+	if err := fs.WalkDir(os.DirFS(root), ".", func(path string, entry fs.DirEntry, err error) error {
+		if err == nil && !entry.IsDir() {
+			t.Errorf("unexpected file: %s", path)
 		}
+		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
-}
-
-func filepathWalk(root string, visit func(fs.DirEntry)) error {
-	return fs.WalkDir(os.DirFS(root), ".", func(_ string, entry fs.DirEntry, err error) error {
-		if err == nil {
-			visit(entry)
-		}
-		return err
-	})
 }
 
 func TestStoreRejectsAnIDOrKindOutsideTheGrammar(t *testing.T) {
