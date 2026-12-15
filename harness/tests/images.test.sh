@@ -22,8 +22,9 @@ source "$HARNESS_DIR/outer.sh"
 source "$TESTS_DIR/daemon.sh"
 
 CALLER_HOST="${DOCKER_HOST:-}"
-TEST_ROOT=""
+TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/kx-images-test.XXXXXX")"
 SCENARIOS_TMP=""
+TEST_BUNDLE=""
 
 test_cleanup() {
   local st=$?
@@ -34,6 +35,43 @@ test_cleanup() {
   exit "$st"
 }
 trap test_cleanup EXIT
+
+test_save_flag_validation() {
+  local nonempty="$TEST_ROOT/nonempty-save"
+  local empty_dir="$TEST_ROOT/empty-save"
+  mkdir -p "$nonempty" "$empty_dir"
+  printf 'x\n' > "$nonempty/existing"
+
+  local out rc=0
+  out="$(DOCKER_HOST="${CALLER_HOST:-unix:///nonexistent}" bash "$HARNESS_DIR/run.sh" --save "$empty_dir" --images "$empty_dir" noop 2>&1)" || rc=$?
+  expect_code "save_flags: --save and --images mutually exclusive (exit 2)" 2 "$rc" "$out"
+  expect_contains "save_flags: --save and --images message" "$out" "mutually exclusive"
+
+  rc=0
+  out="$(DOCKER_HOST="${CALLER_HOST:-unix:///nonexistent}" bash "$HARNESS_DIR/run.sh" --save "$empty_dir" --keep noop 2>&1)" || rc=$?
+  expect_code "save_flags: --save and --keep mutually exclusive (exit 2)" 2 "$rc" "$out"
+  expect_contains "save_flags: --save and --keep message" "$out" "mutually exclusive"
+
+  rc=0
+  out="$(DOCKER_HOST="${CALLER_HOST:-unix:///nonexistent}" bash "$HARNESS_DIR/run.sh" --save "$empty_dir" 2>&1)" || rc=$?
+  expect_code "save_flags: --save requires at least one scenario (exit 2)" 2 "$rc" "$out"
+  expect_contains "save_flags: usage mentions --save" "$out" "--save"
+
+  rc=0
+  out="$(DOCKER_HOST="${CALLER_HOST:-unix:///nonexistent}" bash "$HARNESS_DIR/run.sh" --save "$nonempty" noop 2>&1)" || rc=$?
+  expect_code "save_flags: --save rejects non-empty directory" 1 "$((rc != 0 ? 1 : 0))" "$out"
+  expect_contains "save_flags: non-empty diagnostic mentions empty" "$out" "empty"
+
+  rc=0
+  out="$(DOCKER_HOST="${CALLER_HOST:-unix:///nonexistent}" bash "$HARNESS_DIR/run.sh" --save "$empty_dir" no-such-scenario 2>&1)" || rc=$?
+  expect_code "save_flags: --save rejects unknown scenario" 1 "$((rc != 0 ? 1 : 0))" "$out"
+  expect_contains "save_flags: unknown scenario message" "$out" "unknown scenario"
+
+  rc=0
+  out="$(DOCKER_HOST="${CALLER_HOST:-unix:///nonexistent}" bash "$HARNESS_DIR/run.sh" --save "$empty_dir" helper.lib 2>&1)" || rc=$?
+  expect_code "save_flags: --save rejects library file name" 1 "$((rc != 0 ? 1 : 0))" "$out"
+  expect_contains "save_flags: library file message" "$out" "library"
+}
 
 test_deploy_image_names_a_missing_version() {
   mkdir -p "$SCENARIOS_TMP"
@@ -92,9 +130,11 @@ expect_not_contains "deploy_image v2 never calls deploy" "$(cat "$log")" "deploy
 finish
 EOF
 
+  local -a img_args=()
+  [[ -n "${TEST_BUNDLE:-}" ]] && img_args=(--images "$TEST_BUNDLE")
   local out rc=0
   out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" \
-    bash "$HARNESS_DIR/run.sh" img-missing-ver 2>&1)" || rc=$?
+    bash "$HARNESS_DIR/run.sh" "${img_args[@]}" img-missing-ver 2>&1)" || rc=$?
   expect_code "deploy_image_names_a_missing_version: scenario exits 0" 0 "$rc" "$out"
 }
 
@@ -164,9 +204,11 @@ expect_eq "deploy_compose missing ref never calls deploy" "" "$(cat "$log")"
 finish
 EOF
 
+  local -a img_args=()
+  [[ -n "${TEST_BUNDLE:-}" ]] && img_args=(--images "$TEST_BUNDLE")
   local out rc=0
   out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" \
-    bash "$HARNESS_DIR/run.sh" compose-missing-ref 2>&1)" || rc=$?
+    bash "$HARNESS_DIR/run.sh" "${img_args[@]}" compose-missing-ref 2>&1)" || rc=$?
   expect_code "deploy_compose_names_a_missing_reference: scenario exits 0" 0 "$rc" "$out"
 }
 
@@ -260,25 +302,224 @@ expect_eq "compose_env_plain unset var: no deploy" "" "$(cat "$log")"
 finish
 EOF
 
+  local -a img_args=()
+  [[ -n "${TEST_BUNDLE:-}" ]] && img_args=(--images "$TEST_BUNDLE")
   local out rc=0
   out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" \
-    bash "$HARNESS_DIR/run.sh" compose-env-plain 2>&1)" || rc=$?
+    bash "$HARNESS_DIR/run.sh" "${img_args[@]}" compose-env-plain 2>&1)" || rc=$?
   expect_code "deploy_compose_resolves_a_variable_from_env_plain: scenario exits 0" 0 "$rc" "$out"
 }
 
+test_save_writes_every_part_of_the_bundle() {
+  if [[ -n "${HARNESS_TEST_BUNDLE:-}" && -d "$HARNESS_TEST_BUNDLE" ]]; then
+    echo "SKIP: test_save_writes_every_part_of_the_bundle requires internet (using HARNESS_TEST_BUNDLE)"
+    rm -rf -- "$TEST_DAEMON_DIR/tmp/saved-bundle"
+    cp -R -- "$HARNESS_TEST_BUNDLE" "$TEST_DAEMON_DIR/tmp/saved-bundle"
+    TEST_BUNDLE="$TEST_DAEMON_DIR/tmp/saved-bundle"
+    return 0
+  fi
+
+  mkdir -p "$SCENARIOS_TMP"
+  cat > "$SCENARIOS_TMP/save-tiny.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+images_ready save-tiny
+finish
+EOF
+  cat > "$SCENARIOS_TMP/save-tiny.images" <<'EOF'
+pull alpine/socat:latest@sha256:2443f596b9f49110a2c7de7d55cf64f5398caa1943b9552ff11469afab3137ed alpine/socat:latest
+EOF
+
+  local out_dir="$TEST_DAEMON_DIR/tmp/saved-bundle"
+  rm -rf -- "$out_dir"
+  local out rc=0
+  out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" \
+    bash "$HARNESS_DIR/run.sh" --save "$out_dir" save-tiny 2>&1)" || rc=$?
+  expect_code "save_writes_bundle: run.sh --save exits 0" 0 "$rc" "$out"
+
+  expect_code "save_writes_bundle: runner/rootfs.tar exists" 1 "$([[ -f "$out_dir/runner/rootfs.tar" ]] && echo 1 || echo 0)" ""
+  expect_code "save_writes_bundle: runner/rootfs.sha256 exists" 1 "$([[ -f "$out_dir/runner/rootfs.sha256" ]] && echo 1 || echo 0)" ""
+  local rfs_rc=0
+  ( cd "$out_dir/runner" && sha256sum -c rootfs.sha256 >/dev/null 2>&1 ) || rfs_rc=$?
+  expect_code "save_writes_bundle: runner/rootfs.sha256 verifies" 0 "$rfs_rc" ""
+
+  local want_fname want_sha got_sha=""
+  read -r _ want_fname want_sha < <(awk 'NF>=3 && $1 !~ /^#/ {print $1, $2, $3; exit}' "$HARNESS_DIR/kedgr-versions.txt")
+  expect_code "save_writes_bundle: kedgr/$want_fname exists" 1 "$([[ -f "$out_dir/kedgr/$want_fname" ]] && echo 1 || echo 0)" ""
+  [[ -f "$out_dir/kedgr/$want_fname" ]] && got_sha="$(sha256sum "$out_dir/kedgr/$want_fname" | awk '{print $1}')"
+  expect_eq "save_writes_bundle: kedgr binary sha256 matches pinned value" "$want_sha" "$got_sha"
+
+  expect_code "save_writes_bundle: index.tsv exists and non-empty" 1 "$([[ -s "$out_dir/index.tsv" ]] && echo 1 || echo 0)" ""
+  local idx_ok=1 rows=0 f ref sha actual
+  while IFS=$'\t' read -r f ref sha; do
+    [[ -z "$f" ]] && continue
+    rows=$((rows + 1))
+    if [[ -z "$ref" || ! -f "$out_dir/$f" || ! -r "$out_dir/$f" ]]; then
+      idx_ok=0
+      break
+    fi
+    actual="$(sha256sum "$out_dir/$f" | awk '{print $1}')"
+    if [[ "$actual" != "$sha" ]]; then
+      idx_ok=0
+      break
+    fi
+  done < "$out_dir/index.tsv"
+  expect_code "save_writes_bundle: all index.tsv files exist with matching sha256" 1 "$((rows >= 3 && idx_ok == 1 ? 1 : 0))" "rows=$rows idx_ok=$idx_ok"
+  TEST_BUNDLE="$out_dir"
+}
+
+test_with_a_bundle_nothing_is_pulled_built_or_downloaded() {
+  [[ -n "${TEST_BUNDLE:-}" && -d "$TEST_BUNDLE" ]] || die "missing TEST_BUNDLE"
+  mkdir -p "$SCENARIOS_TMP"
+  cat > "$SCENARIOS_TMP/replay-shimmed.images" <<'EOF'
+pull alpine/socat:latest@sha256:2443f596b9f49110a2c7de7d55cf64f5398caa1943b9552ff11469afab3137ed alpine/socat:latest
+EOF
+  cat > "$SCENARIOS_TMP/replay-shimmed.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+real_docker="$(command -v docker)"
+real_curl="$(command -v curl)"
+shim="/harness/home/offline-shims"
+mkdir -p "$shim"
+
+cat > "$shim/docker" <<SH
+#!/usr/bin/env bash
+case "\${1:-}" in
+  pull|build)
+    echo "FORBIDDEN docker \$1 called during bundle replay" >&2
+    exit 99
+    ;;
+esac
+exec "$real_docker" "\$@"
+SH
+chmod +x "$shim/docker"
+
+cat > "$shim/curl" <<SH
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  case "\$arg" in
+    http://127.0.0.1*|http://localhost*) ;;
+    http://*|https://*)
+      echo "FORBIDDEN non-loopback curl URL: \$arg" >&2
+      exit 98
+      ;;
+  esac
+done
+exec "$real_curl" "\$@"
+SH
+chmod +x "$shim/curl"
+
+export PATH="$shim:$PATH"
+images_ready replay-shimmed
+kedgr_fetch
+ver="$("$KEDGR" version --json </dev/null)"
+expect_contains "bundle_replay: released CLI reports v3.0.0" "$ver" '"v3.0.0"'
+if registry_has alpine/socat latest; then
+  expect_code "bundle_replay: registry serves alpine/socat:latest" 0 0 ""
+else
+  expect_code "bundle_replay: registry serves alpine/socat:latest" 0 1 ""
+fi
+finish
+EOF
+
+  local out rc=0
+  out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" \
+    bash "$HARNESS_DIR/run.sh" --images "$TEST_BUNDLE" replay-shimmed 2>&1)" || rc=$?
+  expect_code "with_a_bundle_nothing_is_pulled_built_or_downloaded: exits 0" 0 "$rc" "$out"
+}
+
+test_a_bundle_without_a_line_of_the_scenario_fails_before_any_load() {
+  [[ -n "${TEST_BUNDLE:-}" && -d "$TEST_BUNDLE" ]] || die "missing TEST_BUNDLE"
+  mkdir -p "$SCENARIOS_TMP"
+  cat > "$SCENARIOS_TMP/replay-missing.images" <<'EOF'
+pull alpine/socat:latest@sha256:2443f596b9f49110a2c7de7d55cf64f5398caa1943b9552ff11469afab3137ed alpine/socat:latest
+pull alpine/socat:latest@sha256:2443f596b9f49110a2c7de7d55cf64f5398caa1943b9552ff11469afab3137ed extra/not-in-bundle:v99
+EOF
+  cat > "$SCENARIOS_TMP/replay-missing.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+out="" rc=0
+out="$(images_ready replay-missing 2>&1)" || rc=$?
+expect_code "bundle_missing_line: images_ready fails" 1 "$((rc != 0 ? 1 : 0))" "$out"
+expect_contains "bundle_missing_line: diagnostic names missing reference" "$out" "extra/not-in-bundle:v99"
+imgs="$(complete_listing d images -aq)"
+expect_eq "bundle_missing_line: no image loaded into private daemon" "" "$imgs"
+finish
+EOF
+
+  local out rc=0
+  out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" \
+    bash "$HARNESS_DIR/run.sh" --images "$TEST_BUNDLE" replay-missing 2>&1)" || rc=$?
+  expect_code "bundle_without_a_line_fails_before_any_load: scenario exits 0" 0 "$rc" "$out"
+}
+
+test_a_tar_that_differs_from_the_index_is_refused() {
+  [[ -n "${TEST_BUNDLE:-}" && -d "$TEST_BUNDLE" ]] || die "missing TEST_BUNDLE"
+  local bad_bundle="$TEST_DAEMON_DIR/tmp/corrupt-bundle"
+  rm -rf -- "$bad_bundle"
+  cp -R -- "$TEST_BUNDLE" "$bad_bundle"
+
+  local tar_name
+  tar_name="$(awk -F'\t' '$2 == "alpine/socat:latest" {print $1; exit}' "$bad_bundle/index.tsv")"
+  [[ -n "$tar_name" && -f "$bad_bundle/$tar_name" ]] || die "corrupt test: alpine/socat:latest not found in index.tsv"
+  printf 'X' >> "$bad_bundle/$tar_name"
+
+  mkdir -p "$SCENARIOS_TMP"
+  cat > "$SCENARIOS_TMP/replay-corrupt.images" <<'EOF'
+pull alpine/socat:latest@sha256:2443f596b9f49110a2c7de7d55cf64f5398caa1943b9552ff11469afab3137ed alpine/socat:latest
+EOF
+  cat > "$SCENARIOS_TMP/replay-corrupt.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+real_docker="$(command -v docker)"
+shim="/harness/home/corrupt-shims"
+load_log="/harness/home/load.log"
+mkdir -p "$shim"
+: > "$load_log"
+cat > "$shim/docker" <<SH
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "load" ]]; then
+  printf 'LOAD_CALLED: %s\n' "\$*" >> "$load_log"
+fi
+exec "$real_docker" "\$@"
+SH
+chmod +x "$shim/docker"
+export PATH="$shim:$PATH"
+
+out="" rc=0
+out="$(images_ready replay-corrupt 2>&1)" || rc=$?
+expect_code "bundle_corrupt_tar: images_ready fails" 1 "$((rc != 0 ? 1 : 0))" "$out"
+expect_contains "bundle_corrupt_tar: diagnostic names corrupted reference" "$out" "alpine/socat:latest"
+expect_eq "bundle_corrupt_tar: docker load never called" "" "$(cat "$load_log")"
+imgs="$(complete_listing d images -aq)"
+expect_eq "bundle_corrupt_tar: no image loaded into private daemon" "" "$imgs"
+finish
+EOF
+
+  local out rc=0
+  out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" \
+    bash "$HARNESS_DIR/run.sh" --images "$bad_bundle" replay-corrupt 2>&1)" || rc=$?
+  expect_code "tar_that_differs_from_the_index_is_refused: scenario exits 0" 0 "$rc" "$out"
+}
+
+test_save_flag_validation
+
 if ! test_daemon_supported; then
-  echo "SKIP: images.test.sh requires Linux disposable daemon (skipped on Docker Desktop)"
+  echo "SKIP: images.test.sh Docker tests require Linux disposable daemon (skipped on Docker Desktop)"
   finish
   exit $?
 fi
 
 [[ -n "$CALLER_HOST" ]] || die "DOCKER_HOST must be set to run images tests"
-TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/kx-images-test.XXXXXX")"
 test_env_init "$TEST_ROOT/test-client"
 test_daemon_start >/dev/null
 SCENARIOS_TMP="$TEST_DAEMON_DIR/tmp/scenarios"
 export DOCKER_HOST="$TEST_DAEMON_HOST"
 
+test_save_writes_every_part_of_the_bundle
+test_with_a_bundle_nothing_is_pulled_built_or_downloaded
+test_a_bundle_without_a_line_of_the_scenario_fails_before_any_load
+test_a_tar_that_differs_from_the_index_is_refused
 test_deploy_image_names_a_missing_version
 test_deploy_compose_names_a_missing_reference
 test_deploy_compose_resolves_a_variable_from_env_plain

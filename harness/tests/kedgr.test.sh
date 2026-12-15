@@ -164,6 +164,7 @@ test_kedgr_fetch_refuses_a_wrong_checksum() {
   local ok_out ok_rc=0
   ok_out="$(
     HARNESS_HOME="$good_home" \
+    HARNESS_BUNDLE_ROOT="$TEST_ROOT/no-such-bundle" \
     KEDGR_VERSIONS_FILE="$good_vers" \
     HARNESS_KEDGR_URL="$(to_file_url "$good_src")" \
     bash -euo pipefail -c '
@@ -186,6 +187,7 @@ test_kedgr_fetch_refuses_a_wrong_checksum() {
   local bad_out bad_rc=0
   bad_out="$(
     HARNESS_HOME="$bad_home" \
+    HARNESS_BUNDLE_ROOT="$TEST_ROOT/no-such-bundle" \
     HARNESS_KEDGR_URL="$(to_file_url "$bad_src")" \
     bash -euo pipefail -c '
       source "$1/lib.sh"
@@ -196,6 +198,104 @@ test_kedgr_fetch_refuses_a_wrong_checksum() {
   expect_code "kedgr_fetch_bad: exits non-zero" 1 "$((bad_rc != 0 ? 1 : 0))" "$bad_out"
   expect_contains "kedgr_fetch_bad: reports exact SHA-256 mismatch message" "$bad_out" "SHA-256 mismatch for kedgr-linux-amd64"
   expect_code "kedgr_fetch_bad: leaves no copy at HARNESS_HOME/kedgr" 0 "$([[ -e "$bad_home/kedgr" ]] && echo 1 || echo 0)" ""
+
+  # Part 3 (F33): Corrupt bytes in bundle's kedgr/kedgr-linux-amd64 fail with exact message,
+  # leave no copy, and never invoke curl.
+  local bad_bhome="$TEST_ROOT/fetch-bad-bundle-home"
+  local bad_bundle="$TEST_ROOT/fetch-bad-bundle"
+  local curl_shim="$TEST_ROOT/curl-shim-bad"
+  local curl_log="$TEST_ROOT/curl-bad.log"
+  mkdir -p "$bad_bhome" "$bad_bundle/kedgr" "$curl_shim"
+  printf 'corrupt-bundle-bytes\n' > "$bad_bundle/kedgr/kedgr-linux-amd64"
+  cat > "$curl_shim/curl" <<EOF
+#!/usr/bin/env bash
+printf 'CURL_CALLED: %s\n' "\$*" >> "$curl_log"
+exit 99
+EOF
+  chmod +x "$curl_shim/curl"
+  : > "$curl_log"
+
+  local bbad_out bbad_rc=0
+  bbad_out="$(
+    PATH="$curl_shim:$PATH" \
+    HARNESS_HOME="$bad_bhome" \
+    HARNESS_BUNDLE_ROOT="$bad_bundle" \
+    bash -euo pipefail -c '
+      source "$1/lib.sh"
+      source "$1/kedgr.sh"
+      kedgr_fetch
+    ' -- "$HARNESS_DIR" 2>&1
+  )" || bbad_rc=$?
+  expect_code "kedgr_fetch_bad_bundle: exits non-zero" 1 "$((bbad_rc != 0 ? 1 : 0))" "$bbad_out"
+  expect_contains "kedgr_fetch_bad_bundle: reports exact SHA-256 mismatch message" "$bbad_out" "SHA-256 mismatch for kedgr-linux-amd64"
+  expect_code "kedgr_fetch_bad_bundle: leaves no copy at HARNESS_HOME/kedgr" 0 "$([[ -e "$bad_bhome/kedgr" ]] && echo 1 || echo 0)" ""
+  expect_eq "kedgr_fetch_bad_bundle: curl never called" "" "$(cat "$curl_log")"
+}
+
+test_kedgr_fetch_with_a_bundle_downloads_nothing() {
+  local curl_shim="$TEST_ROOT/curl-shim-bundle"
+  local curl_log="$TEST_ROOT/curl-bundle.log"
+  mkdir -p "$curl_shim"
+  cat > "$curl_shim/curl" <<EOF
+#!/usr/bin/env bash
+printf 'CURL_CALLED: %s\n' "\$*" >> "$curl_log"
+exit 99
+EOF
+  chmod +x "$curl_shim/curl"
+
+  # Case 1: Verified CLI present in bundle -> copies, sets +x, exports KEDGR, never calls curl.
+  local bhome="$TEST_ROOT/bundle-ok-home"
+  local bundle="$TEST_ROOT/bundle-ok"
+  local bvers="$TEST_ROOT/bundle-ok-versions.txt"
+  mkdir -p "$bhome" "$bundle/kedgr"
+  printf '#!/bin/sh\necho bundled-kedgr\n' > "$bundle/kedgr/kedgr-linux-amd64"
+  local want_sha
+  want_sha="$(sha256sum "$bundle/kedgr/kedgr-linux-amd64" | awk '{print $1}')"
+  printf 'v3.0.0 kedgr-linux-amd64 %s\n' "$want_sha" > "$bvers"
+  : > "$curl_log"
+
+  local ok_out ok_rc=0
+  ok_out="$(
+    PATH="$curl_shim:$PATH" \
+    HARNESS_HOME="$bhome" \
+    HARNESS_BUNDLE_ROOT="$bundle" \
+    KEDGR_VERSIONS_FILE="$bvers" \
+    bash -euo pipefail -c '
+      source "$1/lib.sh"
+      source "$1/kedgr.sh"
+      kedgr_fetch
+      printf "KEDGR=%s\n" "$KEDGR"
+    ' -- "$HARNESS_DIR" 2>&1
+  )" || ok_rc=$?
+  expect_code "kedgr_fetch_bundle_ok: exits 0" 0 "$ok_rc" "$ok_out"
+  expect_contains "kedgr_fetch_bundle_ok: exports KEDGR" "$ok_out" "KEDGR=$bhome/kedgr"
+  expect_code "kedgr_fetch_bundle_ok: binary is executable" 1 "$([[ -x "$bhome/kedgr" ]] && echo 1 || echo 0)" ""
+  local got_sha=""
+  [[ -f "$bhome/kedgr" ]] && got_sha="$(sha256sum "$bhome/kedgr" | awk '{print $1}')"
+  expect_eq "kedgr_fetch_bundle_ok: sha256 matches pinned value" "$want_sha" "$got_sha"
+  expect_eq "kedgr_fetch_bundle_ok: curl never called" "" "$(cat "$curl_log")"
+
+  # Case 2: Bundle directory exists, CLI file missing -> fails naming missing source, never calls curl.
+  local mhome="$TEST_ROOT/bundle-miss-home"
+  local mbundle="$TEST_ROOT/bundle-miss"
+  mkdir -p "$mhome" "$mbundle"
+  : > "$curl_log"
+
+  local miss_out miss_rc=0
+  miss_out="$(
+    PATH="$curl_shim:$PATH" \
+    HARNESS_HOME="$mhome" \
+    HARNESS_BUNDLE_ROOT="$mbundle" \
+    KEDGR_VERSIONS_FILE="$bvers" \
+    bash -euo pipefail -c '
+      source "$1/lib.sh"
+      source "$1/kedgr.sh"
+      kedgr_fetch
+    ' -- "$HARNESS_DIR" 2>&1
+  )" || miss_rc=$?
+  expect_code "kedgr_fetch_bundle_missing: exits non-zero" 1 "$((miss_rc != 0 ? 1 : 0))" "$miss_out"
+  expect_contains "kedgr_fetch_bundle_missing: names missing source" "$miss_out" "$mbundle/kedgr/kedgr-linux-amd64"
+  expect_eq "kedgr_fetch_bundle_missing: curl never called" "" "$(cat "$curl_log")"
 }
 
 test_registry_binding_is_read_back() {
@@ -415,6 +515,7 @@ test_wrappers_put_flags_before_a_bare_double_dash
 test_released_cli_targets_local_and_remote_commands
 test_secret_put_names_project_environment_folder_and_registry
 test_kedgr_fetch_refuses_a_wrong_checksum
+test_kedgr_fetch_with_a_bundle_downloads_nothing
 test_registry_binding_is_read_back
 test_pinned_digest_accepts_history_and_stack_refs
 test_deploy_image_checks_local_digest
