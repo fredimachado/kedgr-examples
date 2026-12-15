@@ -11,12 +11,14 @@ source "$HARNESS_DIR/lib.sh"
 source "$HARNESS_DIR/outer.sh"
 
 usage() {
-  echo "usage: harness/run.sh [--keep] [--images DIR] SCENARIO..." >&2
+  echo "usage: harness/run.sh [--keep] [--images DIR] [--save DIR] SCENARIO..." >&2
   exit 2
 }
 
 HARNESS_KEEP=0
 HARNESS_BUNDLE_DIR=""
+HARNESS_SAVE_DIR=""
+HARNESS_SAVE=0
 SCENARIOS=()
 
 while [[ $# -gt 0 ]]; do
@@ -28,6 +30,12 @@ while [[ $# -gt 0 ]]; do
     --images)
       [[ $# -ge 2 ]] || usage
       HARNESS_BUNDLE_DIR="$2"
+      shift 2
+      ;;
+    --save)
+      [[ $# -ge 2 ]] || usage
+      HARNESS_SAVE_DIR="$2"
+      HARNESS_SAVE=1
       shift 2
       ;;
     -h|--help)
@@ -52,6 +60,45 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ "${#SCENARIOS[@]}" -gt 0 ]] || usage
+
+if [[ "$HARNESS_SAVE" -eq 1 ]]; then
+  if [[ -n "$HARNESS_BUNDLE_DIR" ]]; then
+    echo "harness: --save and --images are mutually exclusive" >&2
+    exit 2
+  fi
+  if [[ "$HARNESS_KEEP" -eq 1 ]]; then
+    echo "harness: --save and --keep are mutually exclusive" >&2
+    exit 2
+  fi
+  if [[ -e "$HARNESS_SAVE_DIR" && ! -d "$HARNESS_SAVE_DIR" ]]; then
+    die "save path exists and is not a directory: $HARNESS_SAVE_DIR"
+  fi
+  if [[ -d "$HARNESS_SAVE_DIR" ]]; then
+    save_entries=""
+    if ! save_entries="$(ls -A -- "$HARNESS_SAVE_DIR" 2>&1)"; then
+      die "cannot inspect save directory '$HARNESS_SAVE_DIR': $save_entries"
+    fi
+    if [[ -n "$save_entries" ]]; then
+      die "save directory must be empty or new: $HARNESS_SAVE_DIR"
+    fi
+  fi
+  for s in "${SCENARIOS[@]}"; do
+    if [[ "$s" == *.lib || "$s" == *.lib.sh || "$s" == */* || "$s" == *".."* ]]; then
+      die "save mode rejects library or invalid scenario name: $s"
+    fi
+    if [[ -n "${HARNESS_SCENARIOS_DIR:-}" && -f "$HARNESS_SCENARIOS_DIR/$s.sh" ]]; then
+      continue
+    elif [[ -f "$HARNESS_DIR/scenarios/$s.sh" ]]; then
+      if [[ "$s" != "noop" && ! -f "$HARNESS_DIR/scenarios/$s.images" ]]; then
+        die "save mode requires images file for example scenario '$s'"
+      fi
+    else
+      die "unknown scenario: $s"
+    fi
+  done
+  mkdir -p -- "$HARNESS_SAVE_DIR"
+  HARNESS_SAVE_DIR="$(cd "$HARNESS_SAVE_DIR" && pwd)"
+fi
 
 if [[ -n "${HARNESS_RUN_ID:-}" ]]; then
   validate_run_id "$HARNESS_RUN_ID" || exit 2
@@ -131,7 +178,12 @@ trap 'on_signal 143' TERM
 outer_env "$BUILD_TMP"
 BUILD_ARMED=1
 (
-  runner_image "$HARNESS_BUNDLE_DIR" "$BUILD_TOKEN" > "$BUILD_TMP/image_id"
+  if [[ "$HARNESS_SAVE" -eq 1 ]]; then
+    runner_build_and_export "$HARNESS_SAVE_DIR"
+    runner_image "$HARNESS_SAVE_DIR" "$BUILD_TOKEN" > "$BUILD_TMP/image_id"
+  else
+    runner_image "$HARNESS_BUNDLE_DIR" "$BUILD_TOKEN" > "$BUILD_TMP/image_id"
+  fi
 ) &
 CURRENT_CHILD=$!
 if [[ "$INTERRUPTED" -ne 0 ]]; then
@@ -178,6 +230,97 @@ fi
 IMAGE_ID="$(cat "$BUILD_TMP/image_id")"
 
 overall=0
+if [[ "$HARNESS_SAVE" -eq 1 ]]; then
+  if [[ -n "${HARNESS_RUN_ID:-}" ]]; then
+    SCEN_RUN_ID="$HARNESS_RUN_ID"
+  else
+    SCEN_RUN_ID="kx-$(rand_hex 4)"
+  fi
+  SCEN_TOKEN="$(rand_hex 16)"
+  SCEN_RUN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kx-run.XXXXXX")"
+  chmod 700 "$SCEN_RUN_DIR"
+  mkdir -p "$SCEN_RUN_DIR/logs"
+  ACTIVE_RUN_ID="$SCEN_RUN_ID"
+  ACTIVE_TOKEN="$SCEN_TOKEN"
+  ACTIVE_RUN_DIR="$SCEN_RUN_DIR"
+
+  (
+    HARNESS_BUNDLE_DIR="" HARNESS_SAVE=1 HARNESS_SAVE_DIR="$HARNESS_SAVE_DIR" \
+      run_one "$IMAGE_ID" "${SCENARIOS[0]}" "$SCEN_RUN_ID" "$SCEN_TOKEN" "$SCEN_RUN_DIR" "${SCENARIOS[@]:1}"
+  ) &
+  CURRENT_CHILD=$!
+  if [[ "$INTERRUPTED" -ne 0 ]]; then
+    kill -TERM "$CURRENT_CHILD" 2>/dev/null || true
+  fi
+
+  rc=0
+  child_killed=0
+  cleanup_deadline=0
+  while true; do
+    if [[ "$INTERRUPTED" -eq 0 ]]; then
+      set +e
+      wait "$CURRENT_CHILD"
+      rc=$?
+      set -e
+      if ! kill -0 "$CURRENT_CHILD" 2>/dev/null; then
+        break
+      fi
+      cleanup_deadline=$((SECONDS + HARNESS_CHILD_CLEANUP_TIMEOUT))
+    else
+      if [[ "$cleanup_deadline" -eq 0 ]]; then
+        cleanup_deadline=$((SECONDS + HARNESS_CHILD_CLEANUP_TIMEOUT))
+      fi
+      if ! kill -0 "$CURRENT_CHILD" 2>/dev/null; then
+        set +e
+        wait "$CURRENT_CHILD"
+        rc=$?
+        set -e
+        break
+      fi
+      if (( SECONDS >= cleanup_deadline )); then
+        printf 'harness: child %s for %s (token %s) did not finish cleanup within %ss; terminating and reconciling in parent\n' \
+          "$CURRENT_CHILD" "$SCEN_RUN_ID" "$SCEN_TOKEN" "$HARNESS_CHILD_CLEANUP_TIMEOUT" >&2
+        kill -KILL "$CURRENT_CHILD" 2>/dev/null || true
+        wait "$CURRENT_CHILD" 2>/dev/null || true
+        child_killed=1
+        rc=1
+        if [[ "$INTERRUPT_RC" -eq 0 ]]; then
+          INTERRUPT_RC=1
+        fi
+        break
+      fi
+      sleep 0.1
+    fi
+  done
+  CURRENT_CHILD=""
+
+  need_logs=0
+  if [[ "$rc" -ne 0 || "$INTERRUPTED" -ne 0 || "$child_killed" -ne 0 ]]; then
+    need_logs=1
+  fi
+  if ! run_cleanup_run "$SCEN_RUN_ID" "$SCEN_TOKEN" "$SCEN_RUN_DIR" "$need_logs" 0 1; then
+    [[ "$rc" -eq 0 ]] && rc=1
+  fi
+  if [[ -d "$SCEN_RUN_DIR" ]]; then
+    rm -rf -- "$SCEN_RUN_DIR"
+  fi
+  ACTIVE_RUN_ID=""
+  ACTIVE_TOKEN=""
+  ACTIVE_RUN_DIR=""
+
+  if [[ "$INTERRUPTED" -ne 0 || "$child_killed" -ne 0 ]]; then
+    printf 'harness: interrupted save run %s (token %s)\n' "$SCEN_RUN_ID" "$SCEN_TOKEN" >&2
+    exit "${INTERRUPT_RC:-1}"
+  fi
+  if [[ "$rc" -eq 0 ]]; then
+    printf 'PASS save\n'
+  else
+    printf 'FAIL save (exit %d)\n' "$rc"
+    overall=1
+  fi
+  exit "$overall"
+fi
+
 for scenario in "${SCENARIOS[@]}"; do
   if [[ "$INTERRUPTED" -ne 0 ]]; then
     break

@@ -66,24 +66,65 @@ Always select the target daemon with `DOCKER_HOST` (contexts are not read):
 DOCKER_HOST=unix:///var/run/docker.sock bash harness/run.sh noop
 ```
 
+Run the `todo-dev` proving scenario online (builds `todo/api`, pulls pinned
+Postgres, Redis, and `alpine/socat` images into the run's private registry,
+downloads the checksum-verified Kedgr v3.0.0 CLI from `harness/kedgr-versions.txt`,
+deploys `todo` dev to a fixture server, and verifies HTTP `POST`/`GET /api/todos`):
+
+```bash
+DOCKER_HOST=npipe:////./pipe/dockerDesktopLinuxEngine bash harness/run.sh todo-dev
+```
+
 Keep the run container for inspection:
 
 ```bash
-DOCKER_HOST=unix:///var/run/docker.sock bash harness/run.sh --keep noop
+DOCKER_HOST=unix:///var/run/docker.sock bash harness/run.sh --keep todo-dev
 ```
 
-Run offline using a directory containing `runner/rootfs.tar` and
-`runner/rootfs.sha256`:
+## Offline bundles (`--save` and `--images`)
+
+Produce a self-contained bundle on a machine with internet (`DIR` must be new or
+empty; `--save` is mutually exclusive with `--images` and `--keep`):
+
+```bash
+DOCKER_HOST=npipe:////./pipe/dockerDesktopLinuxEngine \
+  bash harness/run.sh --save /path/to/bundle todo-dev
+```
+
+A bundle directory holds:
+
+- `runner/rootfs.tar` and `runner/rootfs.sha256` — exported on the host from a
+  created, never-started runner container (`runner_build_and_export`)
+- `kedgr/<file>` — the released Kedgr CLI pinned in `harness/kedgr-versions.txt`
+- `index.tsv` — `FILE<TAB>REFERENCE<TAB>SHA256` for every fixture and scenario image
+- `<n>.tar` — one `docker save` archive per distinct image, loaded only inside the
+  run's private daemon (never on the caller's daemon)
+
+Replay a scenario completely offline from a saved bundle (no pulls, builds, or
+downloads; every archive checksum is verified before any `docker load`):
 
 ```bash
 DOCKER_HOST=unix:///var/tmp/berthy-phase2/docker.sock \
-  bash harness/run.sh --images /path/to/bundle noop
+  bash harness/run.sh --images /path/to/bundle todo-dev
 ```
 
-## Exporting a `rootfs.tar` for offline daemons
+Verify cold offline replay on an initially empty disposable daemon with external
+networking disabled (Linux only):
 
-On a machine with internet (for example, Docker Desktop in Git Bash or a Linux
-host):
+```bash
+DOCKER_HOST=unix:///var/tmp/berthy-phase2/docker.sock \
+  bash harness/tests/cold-replay.sh /path/to/bundle
+```
+
+## Exporting only `rootfs.tar` (H1 bootstrap)
+
+A rootfs-only directory (without `index.tsv` and image archives) is the H1
+bootstrap only (for `noop` and H1 ownership tests). Any offline run that starts
+fixture servers or uses `images_ready` (including `todo-dev`, `images.test.sh`,
+and `peek.test.sh` via `HARNESS_TEST_BUNDLE`) requires a full bundle with
+`index.tsv` produced by `harness/run.sh --save`.
+
+When only the runner rootfs is needed:
 
 ```bash
 DOCKER_HOST=npipe:////./pipe/dockerDesktopLinuxEngine bash -eu -c '
@@ -96,26 +137,24 @@ DOCKER_HOST=npipe:////./pipe/dockerDesktopLinuxEngine bash -eu -c '
 '
 ```
 
-This builds a uniquely labeled runner image, creates
-`/path/to/bundle/runner/rootfs.tar` and `rootfs.sha256` from a created,
-never-started container, removes that container by ID, and removes the labeled
-runner image (`docker rmi --no-prune`) whether the export succeeds or fails.
-
 ## Running the tests
 
-On Linux (WSL or GitHub Actions):
+On Linux with internet (GitHub Actions or local Linux host):
 
 ```bash
 DOCKER_HOST=unix:///var/run/docker.sock bash harness/tests/run.sh
 ```
 
-On an offline Linux daemon (such as the isolated WSL daemon), pass the exported
-`rootfs.tar` (and optionally a saved `harness/server/Dockerfile` image tar for
-the 3-level disjoint-subnet test):
+On an offline Linux daemon (such as the isolated WSL daemon), pass a full saved
+bundle from the same revision (`HARNESS_TEST_BUNDLE`, which includes `index.tsv`
+and the saved images) together with `HARNESS_TEST_ROOTFS` (and optionally
+`HARNESS_TEST_SERVER_TAR` / `HARNESS_TEST_APP_TAR` for H1's 3-level
+disjoint-subnet test):
 
 ```bash
 DOCKER_HOST=unix:///var/tmp/berthy-phase2/docker.sock \
 HARNESS_TEST_ROOTFS=/path/to/bundle/runner/rootfs.tar \
+HARNESS_TEST_BUNDLE=/path/to/bundle \
 HARNESS_TEST_SERVER_TAR=/path/to/server.tar \
 HARNESS_TEST_APP_TAR=/path/to/alpine.tar \
   bash harness/tests/run.sh
@@ -125,4 +164,5 @@ The disposable-daemon tests run on Linux only (`harness/tests/daemon.sh` mounts
 a Unix socket owned by the caller's group and keeps its temp root under
 `/var/tmp` so `/usr/local/bin/dind` does not shadow bind mounts with a `/tmp`
 tmpfs). On Docker Desktop, those tests are skipped with a message while the
-host-side tests and `harness/run.sh` itself still run.
+host-side tests (`manifest.test.sh`, `kedgr.test.sh`, `--save` flag validation,
+and H1 host checks) and `harness/run.sh` itself still run.
