@@ -15,17 +15,18 @@ machine.
 - **Signals.** `run.sh` traps `INT` and `TERM`, forwards `TERM` to the active
   scenario child, waits for its container cleanup to finish, and starts no
   further scenario.
-- **No tags or loads on the caller's daemon.** The runner image is built with
-  `docker build --iidfile --label kedgr-examples.harness.build=<token>` and no
-  `-t`, and run by image ID. On machines with internet it builds
-  `harness/runner/Dockerfile` (base pinned by digest). On offline machines it
-  builds `harness/runner/Dockerfile.rootfs` (`FROM scratch`, `ADD rootfs.tar /`)
-  with `--network=none`. Because the per-invocation label makes the image ID
-  unique to this invocation, concurrent runs never share or remove each other's
-  image. After the run (also on signal, unless `--keep` is set), `run.sh`
-  inspects the image label and removes only its own image with
-  `docker rmi --no-prune` (never `--force`), failing non-zero if inspection or
-  removal fails.
+- **No tags, no loads, no parent images on the caller's daemon.** On machines
+  with internet and `docker buildx`, the runner image is built with BuildKit
+  (`DOCKER_BUILDKIT=1 docker build --iidfile --label kedgr-examples.harness.build=<token>`,
+  no `-t`, base pinned by digest); if `docker buildx version` fails, `run.sh`
+  refuses to fall back to the classic builder (which leaves unlabelled parent
+  images) and directs the caller to pass `--images DIR`. On offline machines (or
+  whenever `--images DIR` is passed), `runner_image` imports `runner/rootfs.tar`
+  after checking `rootfs.sha256` with `docker import --change 'LABEL ...' --change 'ENTRYPOINT ...'`
+  (one untagged image, zero parent images, no tag). After the run (also on
+  signal, unless `--keep` is set), `run.sh` verifies the build label and removes
+  only its own image with `docker rmi --no-prune` (never `--force`), failing
+  non-zero if inspection or removal fails.
 - **Bounded waits.** Host-side create, settle, probe, cleanup, and readiness
   calls plus fixture server readiness probes and diagnostics are individually
   bounded by elapsed time (`HARNESS_CREATE_TIMEOUT=120`,
@@ -42,11 +43,9 @@ machine.
   `Failed run logs saved: <path>` only if the copy succeeded. Diagnostic
   failures are reported and never block container or volume removal. Passing
   runs leave no log directory behind.
-- **Private Docker client config and builder fallback.** `outer_env` requires
-  `DOCKER_HOST` to be set, unsets `DOCKER_CONTEXT`, `BUILDX_CONFIG`, and
-  `BUILDX_BUILDER`, and points `DOCKER_CONFIG` and `HOME` at empty per-run
-  directories. When `docker buildx version` is unavailable under that empty
-  config, `runner_image` falls back to `DOCKER_BUILDKIT=0`.
+- **Private Docker client config.** `outer_env` requires `DOCKER_HOST` to be
+  set, unsets `DOCKER_CONTEXT`, `BUILDX_CONFIG`, and `BUILDX_BUILDER`, and
+  points `DOCKER_CONFIG` and `HOME` at empty per-run directories.
 - **Disjoint subnets across all nesting levels.**
   - Disposable test daemon (`harness/tests/daemon.sh`): `172.22.0.0/24` (`docker0`), `172.23.0.0/16` (pool)
   - Level 1 run daemon (`harness/outer.sh`): `172.24.0.0/24` (`docker0`), `172.25.0.0/16` (pool)

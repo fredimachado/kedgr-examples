@@ -851,6 +851,18 @@ if [[ "\${1:-}" == "build" ]]; then
   done
   exit \$rc
 fi
+if [[ "\${1:-}" == "import" ]]; then
+  out="\$("$REAL_DOCKER" "\$@")"
+  rc=\$?
+  printf '%s\n' "\$out"
+  printf '%s\n' "\$out" > "$b_iid_file"
+  touch "$b_built"
+  for _ in \$(seq 1 300); do
+    [[ -f "$release_b" ]] && break
+    sleep 0.1
+  done
+  exit \$rc
+fi
 exec "$REAL_DOCKER" "\$@"
 EOF
   chmod +x "$shim_b/docker"
@@ -913,35 +925,18 @@ test_f12_existing_images_and_two_runs_images_a() {
   after_all="$(complete_listing docker images -aq --no-trunc | sort)"
   expect_eq "f12_two_runs: docker images -a identical after two runs" "$before_all" "$after_all"
 
-  # Part 2: An existing tagged image AND an existing untagged parent layer image survive.
-  local tagged_id
+  # Part 2: An existing tagged image AND an existing untagged image survive.
+  local tagged_id untagged_id
   tagged_id="$(import_tiny_image "h1test-keep-tagged:1" "keep-tagged")"
-
-  local shim_leg="$TEST_DAEMON_DIR/tmp/shim-f12-leg"
-  mkdir -p "$shim_leg"
-  cat > "$shim_leg/docker" <<EOF
-#!/usr/bin/env bash
-if [[ "\${1:-}" == "buildx" ]]; then exit 1; fi
-exec "$REAL_DOCKER" "\$@"
-EOF
-  chmod +x "$shim_leg/docker"
-
-  # Create an untagged parent image without our build label (same base layers as runner).
-  local parent_iid_file="$TEST_DAEMON_DIR/tmp/f12-parent.iid"
-  DOCKER_BUILDKIT=0 docker build --network=none \
-    -f "$HARNESS_DIR/runner/Dockerfile.rootfs" \
-    --iidfile "$parent_iid_file" \
-    "$BUNDLE_DIR/runner" >/dev/null 2>&1
-  local parent_id
-  parent_id="$(cat "$parent_iid_file")"
+  untagged_id="$(docker import "$BUNDLE_DIR/runner/rootfs.tar")"
 
   local out3 rc3=0
-  out3="$(TMPDIR="$TEST_DAEMON_DIR/tmp" PATH="$shim_leg:$PATH" bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || rc3=$?
+  out3="$(TMPDIR="$TEST_DAEMON_DIR/tmp" bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || rc3=$?
   expect_code "f12_survive: run exits 0" 0 "$rc3" "$out3"
   expect_code "f12_survive: existing tagged image survives" 0 "$(docker image inspect "$tagged_id" >/dev/null 2>&1 && echo 0 || echo 1)" "$tagged_id"
-  expect_code "f12_survive: existing untagged parent layer image survives (--no-prune)" 0 "$(docker image inspect "$parent_id" >/dev/null 2>&1 && echo 0 || echo 1)" "$parent_id"
+  expect_code "f12_survive: existing untagged image survives (--no-prune)" 0 "$(docker image inspect "$untagged_id" >/dev/null 2>&1 && echo 0 || echo 1)" "$untagged_id"
 
-  docker rmi h1test-keep-tagged:1 "$parent_id" >/dev/null 2>&1 || true
+  docker rmi h1test-keep-tagged:1 "$untagged_id" >/dev/null 2>&1 || true
 }
 
 # F12 (round 2): Inspect or rmi failure during runner image cleanup makes run.sh exit non-zero.
@@ -965,6 +960,13 @@ if [[ "\${1:-}" == "build" ]]; then
       [[ -s "\${!next}" ]] && cp "\${!next}" "$built_a"
     fi
   done
+  exit \$rc
+fi
+if [[ "\${1:-}" == "import" ]]; then
+  out="\$("$REAL_DOCKER" "\$@")"
+  rc=\$?
+  printf '%s\n' "\$out"
+  printf '%s\n' "\$out" > "$built_a"
   exit \$rc
 fi
 if [[ "\${1:-}" == "image" && "\${2:-}" == "inspect" ]]; then
@@ -996,6 +998,13 @@ if [[ "\${1:-}" == "build" ]]; then
       [[ -s "\${!next}" ]] && cp "\${!next}" "$built_b"
     fi
   done
+  exit \$rc
+fi
+if [[ "\${1:-}" == "import" ]]; then
+  out="\$("$REAL_DOCKER" "\$@")"
+  rc=\$?
+  printf '%s\n' "\$out"
+  printf '%s\n' "\$out" > "$built_b"
   exit \$rc
 fi
 if [[ "\${1:-}" == "rmi" ]]; then
@@ -1590,7 +1599,7 @@ EOF
   expect_eq "private_config: every call uses caller host, private config, and unset context/buildx" "" "$bad_lines"
 }
 
-test_builder_falls_back_when_buildkit_exported_without_buildx() {
+test_internet_build_refuses_missing_buildx_and_names_images_flag() {
   local shim="$TEST_DAEMON_DIR/tmp/shim-nobuildx"
   local log="$TEST_DAEMON_DIR/tmp/nobuildx.log"
   mkdir -p "$shim"
@@ -1598,29 +1607,25 @@ test_builder_falls_back_when_buildkit_exported_without_buildx() {
 
   cat > "$shim/docker" <<EOF
 #!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$log"
 if [[ "\${1:-}" == "buildx" ]]; then
   echo "docker: unknown command: docker buildx" >&2
   exit 1
-fi
-if [[ "\${1:-}" == "build" ]]; then
-  printf 'BUILDKIT=%s\n' "\${DOCKER_BUILDKIT:-<unset>}" >> "$log"
-  if [[ "\${DOCKER_BUILDKIT:-}" == "1" ]]; then
-    echo "ERROR: BuildKit is enabled but the buildx component is missing or broken." >&2
-    exit 1
-  fi
 fi
 exec "$REAL_DOCKER" "\$@"
 EOF
   chmod +x "$shim/docker"
 
-  local -a extra=()
-  [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
+  local before_imgs
+  before_imgs="$(complete_listing docker images -aq --no-trunc | sort)"
   local out rc=0
   out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" DOCKER_BUILDKIT=1 PATH="$shim:$PATH" \
-    bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || rc=$?
+    bash "$HARNESS_DIR/run.sh" noop 2>&1)" || rc=$?
 
-  expect_code "builder_fallback: exits 0 with DOCKER_BUILDKIT=1 exported" 0 "$rc" "$out"
-  expect_contains "builder_fallback: fell back to DOCKER_BUILDKIT=0" "$(cat "$log")" "BUILDKIT=0"
+  expect_code "missing_buildx: exits non-zero" 1 "$((rc != 0 ? 1 : 0))" "$out"
+  expect_contains "missing_buildx: tells user to pass --images" "$out" "--images"
+  expect_eq "missing_buildx: docker build never called" "" "$(grep '^build ' "$log" || true)"
+  expect_eq "missing_buildx: docker images -a unchanged" "$before_imgs" "$(complete_listing docker images -aq --no-trunc | sort)"
 }
 
 test_a_tagged_archive_in_place_of_the_rootfs_moves_no_tag() {
@@ -1672,8 +1677,8 @@ EOF
   fi
 
   local bad_sub
-  bad_sub="$(grep -E '^(load|import|pull|tag) |^build .* (-t|--tag)(=| )' "$log" || true)"
-  expect_eq "no_load_pull_tag: no forbidden command or tagged build" "" "$bad_sub"
+  bad_sub="$(grep -E '^(load|pull|tag) |^build .* (-t|--tag)(=| )|^import .*rootfs\.tar [^ ]' "$log" || true)"
+  expect_eq "no_load_pull_tag: no forbidden command, tagged build, or tagged import" "" "$bad_sub"
 }
 
 # F9: Record explicit ready=1, full 64-hex CID, and verify volume removal after SIGTERM.
@@ -2023,7 +2028,7 @@ test_a_failed_cleanup_fails_the_run
 test_two_scenarios_get_two_daemons
 test_a_failed_scenario_is_cleaned_up_and_the_next_still_runs
 test_the_outer_docker_calls_use_a_private_config
-test_builder_falls_back_when_buildkit_exported_without_buildx
+test_internet_build_refuses_missing_buildx_and_names_images_flag
 test_a_tagged_archive_in_place_of_the_rootfs_moves_no_tag
 test_the_callers_daemon_sees_no_load_pull_tag_or_tagged_build
 test_term_to_run_sh_cleans_up_before_exit

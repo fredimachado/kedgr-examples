@@ -61,8 +61,9 @@ outer_env() {
   export MSYS_NO_PATHCONV=1
 }
 
-# Build the untagged runner image with a unique per-invocation build label so no
-# two invocations share an image ID (F12, F13).
+# Build (BuildKit-only) or import (--images bundle) the untagged runner image
+# with a unique per-invocation build label so no two invocations share an image
+# ID and no unlabelled parent images are created (F12, F13, council-b F3).
 runner_image() {
   local bundle_dir="${1:-}"
   local build_token="${2:-}"
@@ -70,38 +71,40 @@ runner_image() {
     build_token="$(rand_hex 16)"
   fi
 
-  local bk=0
-  if _d_timeout "$HARNESS_PROBE_TIMEOUT" buildx version >/dev/null 2>&1; then
-    bk=1
+  local rc=0 id=""
+  if [[ -n "$bundle_dir" ]]; then
+    local rdir="$bundle_dir/runner"
+    [[ -f "$rdir/rootfs.tar" ]] || die "missing $rdir/rootfs.tar"
+    [[ -f "$rdir/rootfs.sha256" ]] || die "missing $rdir/rootfs.sha256"
+    (cd "$rdir" && sha256sum -c rootfs.sha256 >&2) || die "checksum failed for $rdir/rootfs.tar"
+    id="$(d import \
+      --change "LABEL kedgr-examples.harness.build=$build_token" \
+      --change 'ENTRYPOINT ["/usr/local/bin/dockerd-entrypoint.sh"]' \
+      "$(host_path "$rdir/rootfs.tar")")" || rc=$?
+    if [[ "$rc" -ne 0 ]] || [[ -z "$id" ]]; then
+      die "failed to import runner image from $rdir/rootfs.tar"
+    fi
+    printf '%s\n' "$id"
+    return 0
+  fi
+
+  if ! _d_timeout "$HARNESS_PROBE_TIMEOUT" buildx version >/dev/null 2>&1; then
+    die "docker buildx is unavailable (classic builder leaves unlabelled parent images); install buildx or pass --images DIR with an exported runner bundle"
   fi
 
   local iidfile iidfile_host
   iidfile="$(mktemp "${TMPDIR:-/tmp}/kx-iid.XXXXXX")"
   iidfile_host="$(host_path "$iidfile")"
-  local rc=0
-  if [[ -n "$bundle_dir" ]]; then
-    local rdir="$bundle_dir/runner"
-    [[ -f "$rdir/rootfs.tar" ]] || { rm -f -- "$iidfile"; die "missing $rdir/rootfs.tar"; }
-    [[ -f "$rdir/rootfs.sha256" ]] || { rm -f -- "$iidfile"; die "missing $rdir/rootfs.sha256"; }
-    (cd "$rdir" && sha256sum -c rootfs.sha256 >&2) || { rm -f -- "$iidfile"; die "checksum failed for $rdir/rootfs.tar"; }
-    DOCKER_BUILDKIT="$bk" d build --network=none \
-      --label "kedgr-examples.harness.build=$build_token" \
-      -f "$(host_path "$OUTER_HARNESS_DIR/runner/Dockerfile.rootfs")" \
-      --iidfile "$iidfile_host" \
-      "$(host_path "$rdir")" >&2 || rc=$?
-  else
-    DOCKER_BUILDKIT="$bk" d build \
-      --label "kedgr-examples.harness.build=$build_token" \
-      --iidfile "$iidfile_host" \
-      "$(host_path "$OUTER_HARNESS_DIR/runner")" >&2 || rc=$?
-  fi
+  DOCKER_BUILDKIT=1 d build \
+    --label "kedgr-examples.harness.build=$build_token" \
+    --iidfile "$iidfile_host" \
+    "$(host_path "$OUTER_HARNESS_DIR/runner")" >&2 || rc=$?
 
   if [[ "$rc" -ne 0 ]] || [[ ! -s "$iidfile" ]]; then
     rm -f -- "$iidfile"
     die "failed to build runner image"
   fi
 
-  local id
   id="$(cat "$iidfile")"
   rm -f -- "$iidfile"
   printf '%s\n' "$id"
