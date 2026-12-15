@@ -84,3 +84,23 @@ func TestThumbnailRefusesNonImagesAndHugeHeaders(t *testing.T) {
 		t.Fatalf("huge header error = %v, want pixel limit rejection before decode", err)
 	}
 }
+
+func TestThumbnailRefusesExtremeEdgesBeforeDecode(t *testing.T) {
+	var input bytes.Buffer
+	if err := png.Encode(&input, image.NewRGBA(image.Rect(0, 0, 1, 1))); err != nil {
+		t.Fatal(err)
+	}
+	for _, size := range [][2]uint32{{1, 40_000_000}, {40_000_000, 1}} {
+		header := append([]byte(nil), input.Bytes()[:33]...)
+		binary.BigEndian.PutUint32(header[16:20], size[0])
+		binary.BigEndian.PutUint32(header[20:24], size[1])
+		binary.BigEndian.PutUint32(header[29:33], crc32.ChecksumIEEE(header[12:29]))
+		if _, err := png.DecodeConfig(bytes.NewReader(header)); err != nil {
+			t.Fatalf("invalid test header: %v", err)
+		}
+		_, _, _, err := scale.Thumbnail(bytes.NewReader(header))
+		if err == nil || err.Error() != "image exceeds edge limit" {
+			t.Fatalf("%dx%d header error = %v, want edge limit rejection before decode", size[0], size[1], err)
+		}
+	}
+}

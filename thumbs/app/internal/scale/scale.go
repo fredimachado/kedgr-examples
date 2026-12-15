@@ -13,6 +13,7 @@ import (
 
 const LongEdge = 256
 const MaxPixels = 40_000_000
+const MaxEdge = 16384
 
 func Thumbnail(src io.Reader) ([]byte, int, int, error) {
 	var header bytes.Buffer
@@ -22,6 +23,9 @@ func Thumbnail(src io.Reader) ([]byte, int, int, error) {
 	}
 	if config.Width <= 0 || config.Height <= 0 || int64(config.Width)*int64(config.Height) > MaxPixels {
 		return nil, 0, 0, errors.New("image exceeds pixel limit")
+	}
+	if config.Width > MaxEdge || config.Height > MaxEdge {
+		return nil, 0, 0, errors.New("image exceeds edge limit")
 	}
 	// DecodeConfig consumes the header; replay it before the remaining stream.
 	img, _, err := image.Decode(io.MultiReader(&header, src))
