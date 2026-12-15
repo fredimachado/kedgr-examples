@@ -15,6 +15,12 @@ mkdir -p "$HOME" "$DOCKER_CONFIG"
 source /src/harness/lib.sh
 # shellcheck source=./servers.sh
 source /src/harness/servers.sh
+# shellcheck source=./images.sh
+source /src/harness/images.sh
+# shellcheck source=./manifest.sh
+source /src/harness/manifest.sh
+# shellcheck source=./kedgr.sh
+source /src/harness/kedgr.sh
 
 scenario_file=""
 if [[ -n "${HARNESS_SCENARIOS_DIR:-}" && -f "$HARNESS_SCENARIOS_DIR/$SCENARIO.sh" ]]; then

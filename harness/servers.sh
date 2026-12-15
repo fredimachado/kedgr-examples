@@ -60,7 +60,9 @@ _servers_ensure_network() {
 }
 
 _servers_ensure_image() {
-  if ! d image inspect "$HARNESS_SERVER_IMAGE" >/dev/null 2>&1; then
+  if declare -F fixture_image >/dev/null 2>&1; then
+    fixture_image "$HARNESS_SERVER_IMAGE"
+  elif ! d image inspect "$HARNESS_SERVER_IMAGE" >/dev/null 2>&1; then
     d build -t "$HARNESS_SERVER_IMAGE" /src/harness/server >&2
   fi
 }
@@ -169,6 +171,72 @@ server_start() {
   ssh_config_add "$name" "$ip"
 
   _server_wait "$name" 30 "sshd on $name" ssh -o BatchMode=yes -o ConnectTimeout=3 "$name" true
+  server_forward "$name" 5000
+}
+
+server_forward() {
+  local name="$1" port="$2"
+  ssh -fNT -o BatchMode=yes -o ExitOnForwardFailure=yes -R "${port}:127.0.0.1:${port}" "$name" </dev/null >/dev/null 2>&1
+}
+
+peek_start() {
+  local server="$1" network="$2" upstream="$3"
+  local listen="${PEEK_SOCAT_LISTEN:-TCP-LISTEN:8080,fork,reuseaddr}"
+  local limit="${PEEK_READY_TIMEOUT:-30}"
+  local id
+  id="$(server_root "$server" docker run -d --network "$network" -p 127.0.0.1:8080:8080 alpine/socat \
+    "$listen" "TCP:$upstream")" || die "peek_start: failed to start socat container on $server"
+  [[ -n "$id" ]] || die "peek_start: empty container ID on $server"
+
+  local deadline=$((SECONDS + limit))
+  local state status logs probe_t rem
+  while true; do
+    rem=$((deadline - SECONDS))
+    if (( rem <= 0 )); then
+      break
+    fi
+    probe_t="$SERVERS_PROBE_TIMEOUT"
+    if (( rem < probe_t )); then
+      probe_t="$rem"
+    fi
+
+    state="$(_server_timeout "$probe_t" docker exec "$server" docker inspect \
+      --format '{{.State.Running}} {{.State.Status}} {{.State.ExitCode}}' "$id" 2>/dev/null || true)"
+    if [[ "$state" == false* ]]; then
+      logs="$(_server_timeout "$SERVERS_PROBE_TIMEOUT" docker exec "$server" docker logs "$id" 2>&1 || true)"
+      peek_stop "$server" "$id"
+      die "peek_start: forward container exited on $server (state: $state): $logs"
+    fi
+
+    if [[ "$state" == true* ]]; then
+      status="$(_server_timeout "$probe_t" ssh -o BatchMode=yes -o ConnectTimeout=3 "$server" \
+        curl -sS -o /dev/null -w '%{http_code}' --max-time "$probe_t" http://127.0.0.1:8080/health 2>/dev/null || true)"
+      if [[ "$status" == "200" ]]; then
+        state="$(_server_timeout "$SERVERS_PROBE_TIMEOUT" docker exec "$server" docker inspect \
+          --format '{{.State.Running}}' "$id" 2>/dev/null || true)"
+        if [[ "$state" == "true" ]]; then
+          printf '%s\n' "$id"
+          return 0
+        fi
+      fi
+    fi
+
+    if (( SECONDS >= deadline )); then
+      break
+    fi
+    sleep 1
+  done
+
+  state="$(_server_timeout "$SERVERS_PROBE_TIMEOUT" docker exec "$server" docker inspect \
+    --format '{{.State.Status}} running={{.State.Running}} exit={{.State.ExitCode}}' "$id" 2>&1 || true)"
+  logs="$(_server_timeout "$SERVERS_PROBE_TIMEOUT" docker exec "$server" docker logs "$id" 2>&1 || true)"
+  peek_stop "$server" "$id"
+  die "peek_start: timed out waiting for /health on $server ($upstream); state: $state; logs: $logs"
+}
+
+peek_stop() {
+  local server="$1" id="$2"
+  server_root "$server" docker rm -f "$id" >/dev/null 2>&1 || true
 }
 
 servers_up() {
