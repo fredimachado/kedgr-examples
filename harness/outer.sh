@@ -110,34 +110,52 @@ runner_image() {
   printf '%s\n' "$id"
 }
 
-# Inspect IMAGE_ID and remove it with --no-prune (never --force) only if its
-# build label matches BUILD_TOKEN. Any inspect, mismatch, or rmi failure is
-# reported and returns non-zero (F12, F13).
+# Find all images carrying kedgr-examples.harness.build=<BUILD_TOKEN> via a
+# complete listing, verify each image's exact build label via docker image
+# inspect, and remove each with rmi --no-prune (never --force). Any listing,
+# inspect, mismatch, or rmi failure is reported and returns non-zero (F12, F13,
+# council-b F3, F4).
 runner_image_cleanup() {
-  local image_id="${1:-}" build_token="${2:-}"
-  if [[ -z "$image_id" || -z "$build_token" ]]; then
-    echo "harness: runner_image_cleanup requires image ID and build token" >&2
+  local build_token="${1:-}"
+  if [[ -z "$build_token" ]]; then
+    echo "harness: runner_image_cleanup requires build token" >&2
     return 1
   fi
 
-  local got_tok=""
-  if ! got_tok="$(_d_timeout "$HARNESS_PROBE_TIMEOUT" image inspect \
-    --format '{{index .Config.Labels "kedgr-examples.harness.build"}}' "$image_id" 2>&1)"; then
-    printf 'harness: failed to inspect runner image %s: %s\n' "$image_id" "$got_tok" >&2
-    return 1
-  fi
-  if [[ "$got_tok" != "$build_token" ]]; then
-    printf 'harness: refusing to remove image %s: build label %q does not match token %q\n' \
-      "$image_id" "$got_tok" "$build_token" >&2
+  local ids=""
+  if ! ids="$(complete_listing _d_timeout "$HARNESS_PROBE_TIMEOUT" images -a -q --no-trunc \
+    --filter "label=kedgr-examples.harness.build=${build_token}")"; then
+    printf 'harness: failed to list runner images for token %s\n' "$build_token" >&2
     return 1
   fi
 
-  local err=""
-  if ! err="$(_d_timeout "$HARNESS_RM_TIMEOUT" rmi --no-prune "$image_id" 2>&1)"; then
-    printf 'harness: failed to remove runner image %s: %s\n' "$image_id" "$err" >&2
-    return 1
-  fi
-  return 0
+  local rc=0 id got_tok err seen=""
+  while IFS= read -r id; do
+    [[ -z "$id" ]] && continue
+    case "$seen" in
+      *"|$id|"*) continue ;;
+    esac
+    seen="${seen}|${id}|"
+
+    if ! got_tok="$(_d_timeout "$HARNESS_PROBE_TIMEOUT" image inspect \
+      --format '{{index .Config.Labels "kedgr-examples.harness.build"}}' "$id" 2>&1)"; then
+      printf 'harness: failed to inspect runner image %s: %s\n' "$id" "$got_tok" >&2
+      rc=1
+      continue
+    fi
+    if [[ "$got_tok" != "$build_token" ]]; then
+      printf 'harness: refusing to remove image %s: build label %q does not match token %q\n' \
+        "$id" "$got_tok" "$build_token" >&2
+      rc=1
+      continue
+    fi
+
+    if ! err="$(_d_timeout "$HARNESS_RM_TIMEOUT" rmi --no-prune "$id" 2>&1)"; then
+      printf 'harness: failed to remove runner image %s: %s\n' "$id" "$err" >&2
+      rc=1
+    fi
+  done <<< "$ids"
+  return "$rc"
 }
 
 runner_rootfs_export() {
@@ -172,21 +190,22 @@ runner_rootfs_export() {
 }
 
 # Build a uniquely labeled runner image, export its rootfs into DIR, and remove
-# that labeled image afterward (on both success and failure) via
-# runner_image_cleanup (F16).
+# any image carrying that build token afterward (on both success and failure)
+# via runner_image_cleanup (F16, council-b F3).
 runner_build_and_export() {
   local dir="$1" bundle_dir="${2:-}"
   (
     set -euo pipefail
     local build_tok="" export_img_id=""
+    build_tok="$(rand_hex 16)"
     # shellcheck disable=SC2329 # invoked by EXIT trap
     _build_export_cleanup() {
       local st=$?
       set +e
       trap '' INT TERM
       trap - EXIT
-      if [[ -n "$export_img_id" && -n "$build_tok" ]]; then
-        runner_image_cleanup "$export_img_id" "$build_tok" || st=1
+      if [[ -n "$build_tok" ]]; then
+        runner_image_cleanup "$build_tok" || st=1
       fi
       exit "$st"
     }
@@ -194,7 +213,6 @@ runner_build_and_export() {
     trap 'exit 143' TERM
     trap _build_export_cleanup EXIT
 
-    build_tok="$(rand_hex 16)"
     export_img_id="$(runner_image "$bundle_dir" "$build_tok")"
     runner_rootfs_export "$export_img_id" "$dir"
   )

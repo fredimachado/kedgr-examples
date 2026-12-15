@@ -14,7 +14,6 @@ TEST_DAEMON_ID=""
 TEST_DAEMON_CALLER_HOST=""
 TEST_DAEMON_CALLER_CFG=""
 TEST_DAEMON_CALLER_ID=""
-TEST_DAEMON_IMG_ID=""
 TEST_DAEMON_BUILD_TOKEN=""
 
 test_daemon_supported() {
@@ -101,14 +100,15 @@ test_daemon_stop() {
     fi
   fi
 
-  # Remove disposable daemon's labeled runner image (verified by build token, --no-prune).
-  if [[ -n "${TEST_DAEMON_IMG_ID:-}" && -n "${TEST_DAEMON_BUILD_TOKEN:-}" && -n "${TEST_DAEMON_CALLER_HOST:-}" ]]; then
+  # Remove disposable daemon's labeled runner image by build token (complete
+  # listing + label verification + --no-prune), even if build failed partway.
+  if [[ -n "${TEST_DAEMON_BUILD_TOKEN:-}" && -n "${TEST_DAEMON_CALLER_HOST:-}" ]]; then
     if ! DOCKER_HOST="$TEST_DAEMON_CALLER_HOST" \
       DOCKER_CONFIG="$TEST_DAEMON_CALLER_CFG" \
       DOCKER_CONTEXT="" \
       BUILDX_CONFIG="" \
       BUILDX_BUILDER="" \
-      runner_image_cleanup "$TEST_DAEMON_IMG_ID" "$TEST_DAEMON_BUILD_TOKEN"; then
+      runner_image_cleanup "$TEST_DAEMON_BUILD_TOKEN"; then
       rc=1
     fi
   fi
@@ -124,7 +124,6 @@ test_daemon_stop() {
   TEST_DAEMON_TOKEN=""
   TEST_DAEMON_HOST=""
   TEST_DAEMON_ID=""
-  TEST_DAEMON_IMG_ID=""
   TEST_DAEMON_BUILD_TOKEN=""
 
   # Restore caller's INT/TERM handlers (F14).
@@ -156,7 +155,6 @@ test_daemon_start() {
   TEST_DAEMON_TOKEN=""
   TEST_DAEMON_HOST=""
   TEST_DAEMON_ID=""
-  TEST_DAEMON_IMG_ID=""
   TEST_DAEMON_BUILD_TOKEN=""
 
   TEST_DAEMON_CALLER_HOST="$DOCKER_HOST"
@@ -191,7 +189,6 @@ test_daemon_start() {
       runner_image "" "$TEST_DAEMON_BUILD_TOKEN"
     fi
   )" || { test_daemon_stop || true; die "test_daemon_start: failed to build runner image on caller daemon"; }
-  TEST_DAEMON_IMG_ID="$img_id"
 
   local hex
   hex="$(rand_hex 4)"

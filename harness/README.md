@@ -23,10 +23,11 @@ machine.
   images) and directs the caller to pass `--images DIR`. On offline machines (or
   whenever `--images DIR` is passed), `runner_image` imports `runner/rootfs.tar`
   after checking `rootfs.sha256` with `docker import --change 'LABEL ...' --change 'ENTRYPOINT ...'`
-  (one untagged image, zero parent images, no tag). After the run (also on
-  signal, unless `--keep` is set), `run.sh` verifies the build label and removes
-  only its own image with `docker rmi --no-prune` (never `--force`), failing
-  non-zero if inspection or removal fails.
+  (one untagged image, zero parent images, no tag). After the run (also on build
+  failure or signal, unless `--keep` is set), cleanup finds this invocation's
+  images by `label=kedgr-examples.harness.build=<token>` (complete listing),
+  verifies each image's exact label with `docker image inspect`, and removes it
+  with `docker rmi --no-prune` (never `--force`), failing non-zero on any error.
 - **Bounded waits.** Host-side create, settle, probe, cleanup, and readiness
   calls plus fixture server readiness probes and diagnostics are individually
   bounded by elapsed time (`HARNESS_CREATE_TIMEOUT=120`,

@@ -68,6 +68,7 @@ fi
 
 BUILD_TMP="$(mktemp -d "${TMPDIR:-/tmp}/kx-build.XXXXXX")"
 BUILD_TOKEN="$(rand_hex 16)"
+BUILD_ARMED=0
 IMAGE_ID=""
 CURRENT_CHILD=""
 INTERRUPTED=0
@@ -80,8 +81,8 @@ run_sh_exit() {
   set +e
   trap '' INT TERM
   trap - EXIT
-  if [[ -n "$IMAGE_ID" && "$HARNESS_KEEP" -eq 0 ]]; then
-    runner_image_cleanup "$IMAGE_ID" "$BUILD_TOKEN" || st=1
+  if [[ "$BUILD_ARMED" -eq 1 && "$HARNESS_KEEP" -eq 0 ]]; then
+    runner_image_cleanup "$BUILD_TOKEN" || st=1
   fi
   rm -rf -- "$BUILD_TMP"
   exit "$st"
@@ -107,6 +108,7 @@ trap 'on_signal 130' INT
 trap 'on_signal 143' TERM
 
 outer_env "$BUILD_TMP"
+BUILD_ARMED=1
 IMAGE_ID="$(runner_image "$HARNESS_BUNDLE_DIR" "$BUILD_TOKEN")"
 
 overall=0

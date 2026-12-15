@@ -1681,6 +1681,114 @@ EOF
   expect_eq "no_load_pull_tag: no forbidden command, tagged build, or tagged import" "" "$bad_sub"
 }
 
+# Council-r1 Item 2 (council-b F3): A build/import that commits the labeled
+# image and then exits non-zero still cleans up that image by label in run.sh
+# and runner_build_and_export.
+test_c2_failed_build_after_image_creation_cleans_up_by_label() {
+  local shim="$TEST_DAEMON_DIR/tmp/shim-c2-postfail"
+  mkdir -p "$shim"
+  cat > "$shim/docker" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "build" || "\${1:-}" == "import" ]]; then
+  "$REAL_DOCKER" "\$@" >/dev/null
+  echo "injected failure after image commit" >&2
+  exit 1
+fi
+exec "$REAL_DOCKER" "\$@"
+EOF
+  chmod +x "$shim/docker"
+
+  local before_imgs
+  before_imgs="$(complete_listing docker images -aq --no-trunc | sort)"
+  local -a extra=()
+  local bundle_arg=""
+  if [[ -n "${HARNESS_TEST_ROOTFS:-}" ]]; then
+    extra=(--images "$BUNDLE_DIR")
+    bundle_arg="$BUNDLE_DIR"
+  fi
+
+  local out_run rc_run=0
+  out_run="$(TMPDIR="$TEST_DAEMON_DIR/tmp" PATH="$shim:$PATH" \
+    bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || rc_run=$?
+  expect_code "c2_postfail_run: exits non-zero" 1 "$((rc_run != 0 ? 1 : 0))" "$out_run"
+  expect_contains "c2_postfail_run: reports injected error" "$out_run" "injected failure after image commit"
+  expect_eq "c2_postfail_run: labeled image cleaned up (docker images -a identical)" "$before_imgs" "$(complete_listing docker images -aq --no-trunc | sort)"
+
+  local out_exp rc_exp=0
+  out_exp="$(
+    PATH="$shim:$PATH" bash -euo pipefail -c '
+      source "$1/lib.sh"
+      source "$1/outer.sh"
+      outer_env "$2/c2-exp-env"
+      runner_build_and_export "$2/c2-exp-out" "$3"
+    ' -- "$HARNESS_DIR" "$TEST_DAEMON_DIR/tmp" "$bundle_arg" 2>&1
+  )" || rc_exp=$?
+  expect_code "c2_postfail_export: exits non-zero" 1 "$((rc_exp != 0 ? 1 : 0))" "$out_exp"
+  expect_eq "c2_postfail_export: labeled image cleaned up (docker images -a identical)" "$before_imgs" "$(complete_listing docker images -aq --no-trunc | sort)"
+}
+
+# Council-r1 Item 2 (council-b F4): Foreign images with a mismatching build
+# label or with no label survive runner_image_cleanup, and the inspect guard
+# refuses them even if returned by docker images.
+test_c2_image_cleanup_guards_foreign_mismatch_and_unlabeled_images() {
+  local my_tok="11112222333344445555666677778888"
+  local other_tok="9999aaaabbbbccccddddeeeeffff0000"
+
+  local tiny_dir="$TEST_DAEMON_DIR/tmp/c2-tiny"
+  mkdir -p "$tiny_dir"
+  echo "tiny" > "$tiny_dir/f.txt"
+  tar -C "$tiny_dir" -cf "$tiny_dir/tiny.tar" f.txt
+
+  local own_id diff_id nolabel_id
+  own_id="$(docker import --change "LABEL kedgr-examples.harness.build=$my_tok" "$tiny_dir/tiny.tar")"
+  diff_id="$(docker import --change "LABEL kedgr-examples.harness.build=$other_tok" "$tiny_dir/tiny.tar" "h1test-c2-diff:1")"
+  nolabel_id="$(docker import "$tiny_dir/tiny.tar" "h1test-c2-nolabel:1")"
+
+  # Part 1: Normal cleanup removes own_id and preserves diff_id + nolabel_id.
+  local rc_ok=0 out_ok
+  out_ok="$(
+    bash -eu -c '
+      source "$1/lib.sh"
+      source "$1/outer.sh"
+      runner_image_cleanup "$2"
+    ' -- "$HARNESS_DIR" "$my_tok" 2>&1
+  )" || rc_ok=$?
+  expect_code "c2_guard_normal: exits 0" 0 "$rc_ok" "$out_ok"
+  expect_code "c2_guard_normal: own image removed" 1 "$(docker image inspect "$own_id" >/dev/null 2>&1 && echo 0 || echo 1)" "$own_id"
+  expect_code "c2_guard_normal: mismatch-label image survives" 0 "$(docker image inspect "$diff_id" >/dev/null 2>&1 && echo 0 || echo 1)" "$diff_id"
+  expect_code "c2_guard_normal: unlabeled image survives" 0 "$(docker image inspect "$nolabel_id" >/dev/null 2>&1 && echo 0 || echo 1)" "$nolabel_id"
+
+  # Part 2: Force docker images to return both foreign IDs to directly test the
+  # inspect token-comparison guard inside runner_image_cleanup.
+  local shim_guard="$TEST_DAEMON_DIR/tmp/shim-c2-guard"
+  mkdir -p "$shim_guard"
+  cat > "$shim_guard/docker" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "images" ]]; then
+  printf '%s\n%s\n' "$diff_id" "$nolabel_id"
+  exit 0
+fi
+exec "$REAL_DOCKER" "\$@"
+EOF
+  chmod +x "$shim_guard/docker"
+
+  local rc_refuse=0 out_refuse
+  out_refuse="$(
+    PATH="$shim_guard:$PATH" bash -eu -c '
+      source "$1/lib.sh"
+      source "$1/outer.sh"
+      runner_image_cleanup "$2"
+    ' -- "$HARNESS_DIR" "$my_tok" 2>&1
+  )" || rc_refuse=$?
+  expect_code "c2_guard_inspect: refuses foreign images with non-zero exit" 1 "$((rc_refuse != 0 ? 1 : 0))" "$out_refuse"
+  expect_contains "c2_guard_inspect: refuses mismatch-label image" "$out_refuse" "refusing to remove image $diff_id"
+  expect_contains "c2_guard_inspect: refuses unlabeled image" "$out_refuse" "refusing to remove image $nolabel_id"
+  expect_eq "c2_guard_inspect: mismatch tag still points to diff_id" "$diff_id" "$(docker image inspect --format '{{.Id}}' h1test-c2-diff:1)"
+  expect_eq "c2_guard_inspect: unlabeled tag still points to nolabel_id" "$nolabel_id" "$(docker image inspect --format '{{.Id}}' h1test-c2-nolabel:1)"
+
+  docker rmi h1test-c2-diff:1 h1test-c2-nolabel:1 >/dev/null 2>&1 || true
+}
+
 # F9: Record explicit ready=1, full 64-hex CID, and verify volume removal after SIGTERM.
 test_term_to_run_sh_cleans_up_before_exit() {
   mkdir -p "$SCENARIOS_TMP"
@@ -2011,6 +2119,8 @@ test_f4_cleanup_never_deletes_inherited_run_base_dir
 test_f5_term_during_inflight_create_cleans_up
 test_f5_repeated_signals_during_cleanup_finish_cleanup
 test_f5_stalled_create_bounds_wait_and_reconciles
+test_c2_failed_build_after_image_creation_cleans_up_by_label
+test_c2_image_cleanup_guards_foreign_mismatch_and_unlabeled_images
 test_f6_scenario_exiting_137_runs_next_scenario
 test_f8_failed_run_preserves_logs_and_prints_path
 test_f8_unusable_failed_logs_dir_still_removes_container_and_volume
