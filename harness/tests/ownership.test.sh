@@ -22,6 +22,7 @@ source "$HARNESS_DIR/outer.sh"
 source "$TESTS_DIR/daemon.sh"
 
 CALLER_HOST="${DOCKER_HOST:-}"
+CALLER_FAILED_LOGS_DIR="${HARNESS_FAILED_LOGS_DIR:-}"
 REAL_DOCKER="$(command -v docker)"
 REAL_MKDIR="$(command -v mkdir)"
 REAL_CP="$(command -v cp)"
@@ -29,6 +30,7 @@ REAL_CP="$(command -v cp)"
 TEST_ROOT=""
 BUNDLE_DIR=""
 SCENARIOS_TMP=""
+EXPECTED_FAIL_LOGS_DIR=""
 
 wait_for_file() {
   local path="$1" pid="$2" limit="${3:-60}"
@@ -429,7 +431,7 @@ EOF
 
   local -a extra=()
   [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
-  TMPDIR="$TEST_DAEMON_DIR/tmp" PATH="$shim:$PATH" \
+  TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_FAILED_LOGS_DIR="$EXPECTED_FAIL_LOGS_DIR" PATH="$shim:$PATH" \
     bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop >"$TEST_DAEMON_DIR/tmp/f5a.out" 2>&1 &
   local rpid=$!
 
@@ -494,7 +496,8 @@ EOF
 
   local -a extra=()
   [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
-  TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" PATH="$shim:$PATH" \
+  TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_FAILED_LOGS_DIR="$EXPECTED_FAIL_LOGS_DIR" \
+    HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" PATH="$shim:$PATH" \
     bash "$HARNESS_DIR/run.sh" "${extra[@]}" f5-slow >"$TEST_DAEMON_DIR/tmp/f5b.out" 2>&1 &
   local rpid=$!
 
@@ -545,7 +548,8 @@ EOF
   local -a extra=()
   [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
   local out rc=0
-  out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" \
+  out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_FAILED_LOGS_DIR="$EXPECTED_FAIL_LOGS_DIR" \
+    HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" \
     bash "$HARNESS_DIR/run.sh" "${extra[@]}" exits-137 noop 2>&1)" || rc=$?
 
   expect_code "f6_exit_137: overall exit 1" 1 "$rc" "$out"
@@ -801,6 +805,7 @@ EOF
   local out_file="$TEST_DAEMON_DIR/tmp/f5-stall.out"
   local t0 t1 elapsed
   TMPDIR="$TEST_DAEMON_DIR/tmp" \
+  HARNESS_FAILED_LOGS_DIR="$EXPECTED_FAIL_LOGS_DIR" \
   HARNESS_RUN_ID="kx-f5stall1" \
   HARNESS_CREATE_TIMEOUT=15 \
   HARNESS_SETTLE_TIMEOUT=2 \
@@ -1118,7 +1123,8 @@ test_refuses_an_existing_container_name() {
   local -a extra=()
   [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
   local out rc=0
-  out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_RUN_ID=kx-taken000 bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || rc=$?
+  out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_FAILED_LOGS_DIR="$EXPECTED_FAIL_LOGS_DIR" \
+    HARNESS_RUN_ID=kx-taken000 bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || rc=$?
 
   expect_code "refuses_existing: non-zero" 1 "$((rc != 0 ? 1 : 0))" "$out"
   expect_contains "refuses_existing: names container" "$out" "kx-taken000"
@@ -1137,6 +1143,11 @@ test_simultaneous_claims_have_one_winner() {
   local before_tmp_failed before_log_failed
   before_tmp_failed="$(find "$tmp_base" -maxdepth 1 -name 'kx-failed-*' 2>/dev/null | sort)"
   before_log_failed="$(find "$log_base" -maxdepth 1 -name 'kx-failed-*' 2>/dev/null | sort)"
+
+  # F22: Isolate losing-claim logs in a known private directory under TEST_ROOT
+  # and remove only that known directory (never derive rm -rf from output).
+  local race_logs="$TEST_ROOT/race-failed-logs"
+  mkdir -p "$race_logs"
 
   local img_id
   img_id="$(
@@ -1166,6 +1177,7 @@ test_simultaneous_claims_have_one_winner() {
     TOKEN="$tok1"
     RUN_DIR="$r1"
     HARNESS_KEEP=1
+    HARNESS_FAILED_LOGS_DIR="$race_logs"
     outer_env "$r1"
     run_claim "$img_id"
   ) >"$r1/out" 2>&1 &
@@ -1178,6 +1190,7 @@ test_simultaneous_claims_have_one_winner() {
     TOKEN="$tok2"
     RUN_DIR="$r2"
     HARNESS_KEEP=1
+    HARNESS_FAILED_LOGS_DIR="$race_logs"
     outer_env "$r2"
     run_claim "$img_id"
   ) >"$r2/out" 2>&1 &
@@ -1210,13 +1223,7 @@ test_simultaneous_claims_have_one_winner() {
   expect_eq "simultaneous_claims: carries winner token" "$winner_tok" "$live_tok"
   expect_eq "simultaneous_claims: container is running" "true" "$live_running"
 
-  # Remove any failed-run log directory printed by the losing claim.
-  local out_file saved_dir
-  for out_file in "$r1/out" "$r2/out"; do
-    while IFS= read -r saved_dir; do
-      [[ -n "$saved_dir" && -d "$saved_dir" ]] && rm -rf -- "$saved_dir"
-    done < <(sed -n 's/^Failed run logs saved: //p' "$out_file")
-  done
+  rm -rf -- "$race_logs"
 
   local after_tmp_failed after_log_failed
   after_tmp_failed="$(find "$tmp_base" -maxdepth 1 -name 'kx-failed-*' 2>/dev/null | sort)"
@@ -1268,7 +1275,8 @@ EOF
   local -a extra=()
   [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
   local out rc=0
-  out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_DOCKERD_TIMEOUT=1 PATH="$shim:$PATH" bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || rc=$?
+  out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_FAILED_LOGS_DIR="$EXPECTED_FAIL_LOGS_DIR" \
+    HARNESS_DOCKERD_TIMEOUT=1 PATH="$shim:$PATH" bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || rc=$?
 
   expect_code "failure_after_create: exits non-zero" 1 "$((rc != 0 ? 1 : 0))" "$out"
   local cid=""
@@ -1330,7 +1338,8 @@ EOF
   local -a extra=()
   [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
   local out rc=0
-  out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" PATH="$shim:$PATH" bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || rc=$?
+  out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_FAILED_LOGS_DIR="$EXPECTED_FAIL_LOGS_DIR" \
+    PATH="$shim:$PATH" bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || rc=$?
 
   expect_code "failed_cleanup_listing: exits non-zero despite passing noop" 1 "$((rc != 0 ? 1 : 0))" "$out"
   expect_contains "failed_cleanup_listing: failure came from listing" "$out" "injected cleanup listing failure"
@@ -1469,7 +1478,8 @@ EOF
   local -a extra=()
   [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
   local out rc=0
-  out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" PATH="$shim:$PATH" bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || rc=$?
+  out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_FAILED_LOGS_DIR="$EXPECTED_FAIL_LOGS_DIR" \
+    PATH="$shim:$PATH" bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || rc=$?
 
   local cid=""
   [[ -s "$cid_copy" ]] && cid="$(cat "$cid_copy")"
@@ -1553,7 +1563,8 @@ EOF
   local -a extra=()
   [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
   local out rc=0
-  out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" PATH="$shim:$PATH" \
+  out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_FAILED_LOGS_DIR="$EXPECTED_FAIL_LOGS_DIR" \
+    HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" PATH="$shim:$PATH" \
     bash "$HARNESS_DIR/run.sh" "${extra[@]}" fails noop 2>&1)" || rc=$?
 
   expect_code "failed_scenario_next_runs: exits 1" 1 "$rc" "$out"
@@ -1666,7 +1677,8 @@ test_a_tagged_archive_in_place_of_the_rootfs_moves_no_tag() {
   before_tags="$(complete_listing docker images --format '{{.Repository}}:{{.Tag}} {{.ID}}' | grep -v '^<none>:<none> ' | sort)"
 
   local out rc=0
-  out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" bash "$HARNESS_DIR/run.sh" --images "$bad_bundle" noop 2>&1)" || rc=$?
+  out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_FAILED_LOGS_DIR="$EXPECTED_FAIL_LOGS_DIR" \
+    bash "$HARNESS_DIR/run.sh" --images "$bad_bundle" noop 2>&1)" || rc=$?
 
   expect_code "tagged_archive_in_rootfs: exits non-zero" 1 "$((rc != 0 ? 1 : 0))" "$out"
   expect_eq "tagged_archive_in_rootfs: victim:1 still points to A" "$id_a" "$(docker image inspect --format '{{.Id}}' victim:1)"
@@ -1750,6 +1762,7 @@ EOF
   [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
   local out_file="$TEST_DAEMON_DIR/tmp/c1-handoff.out"
   TMPDIR="$TEST_DAEMON_DIR/tmp" \
+  HARNESS_FAILED_LOGS_DIR="$EXPECTED_FAIL_LOGS_DIR" \
   HARNESS_RUN_ID="kx-c1hand1" \
   HARNESS_CHILD_CLEANUP_TIMEOUT=5 \
   HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" \
@@ -1830,6 +1843,7 @@ EOF
   [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
   local out_file="$TEST_DAEMON_DIR/tmp/c1-readiness.out"
   TMPDIR="$TEST_DAEMON_DIR/tmp" \
+  HARNESS_FAILED_LOGS_DIR="$EXPECTED_FAIL_LOGS_DIR" \
   HARNESS_RUN_ID="kx-c1read1" \
   HARNESS_CHILD_CLEANUP_TIMEOUT=5 \
   HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" \
@@ -1895,6 +1909,7 @@ EOF
   [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
   local out_file="$TEST_DAEMON_DIR/tmp/c1-kill.out"
   TMPDIR="$TEST_DAEMON_DIR/tmp" \
+  HARNESS_FAILED_LOGS_DIR="$EXPECTED_FAIL_LOGS_DIR" \
   HARNESS_RUN_ID="kx-c1kill1" \
   HARNESS_CHILD_CLEANUP_TIMEOUT=2 \
   HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" \
@@ -2033,8 +2048,8 @@ EOF
   local -a extra=()
   [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
   local out rc=0
-  out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" PATH="$shim:$PATH" \
-    bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || rc=$?
+  out="$(TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_FAILED_LOGS_DIR="$EXPECTED_FAIL_LOGS_DIR" \
+    PATH="$shim:$PATH" bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop 2>&1)" || rc=$?
 
   expect_code "c2r2_f5_fallback: child fallback failure injected" 1 "$([[ -f "$failed_once" ]] && echo 1 || echo 0)" "$out"
   expect_code "c2r2_f5_fallback: exits non-zero" 1 "$((rc != 0 ? 1 : 0))" "$out"
@@ -2132,7 +2147,8 @@ EOF
   before_imgs="$(complete_listing docker images -aq --no-trunc | sort)"
 
   local out_a_file="$TEST_DAEMON_DIR/tmp/f19a.out"
-  TMPDIR="$TEST_DAEMON_DIR/tmp" PATH="$shim_b:$PATH" \
+  TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_FAILED_LOGS_DIR="$EXPECTED_FAIL_LOGS_DIR" \
+    PATH="$shim_b:$PATH" \
     bash "$HARNESS_DIR/run.sh" "${extra[@]}" noop >"$out_a_file" 2>&1 &
   local rpid_a=$!
 
@@ -2175,7 +2191,8 @@ EOF
   chmod +x "$shim_rm/docker"
 
   local out_b_file="$TEST_DAEMON_DIR/tmp/f19b.out"
-  TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_RUN_ID="kx-f19rm01" HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" \
+  TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_FAILED_LOGS_DIR="$EXPECTED_FAIL_LOGS_DIR" \
+    HARNESS_RUN_ID="kx-f19rm01" HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" \
     PATH="$shim_rm:$PATH" \
     bash "$HARNESS_DIR/run.sh" "${extra[@]}" f19-slow >"$out_b_file" 2>&1 &
   local rpid_b=$!
@@ -2336,7 +2353,8 @@ EOF
   local -a extra=()
   [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
 
-  TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" \
+  TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_FAILED_LOGS_DIR="$EXPECTED_FAIL_LOGS_DIR" \
+    HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" \
     bash "$HARNESS_DIR/run.sh" "${extra[@]}" slow-term mark-second >"$TEST_DAEMON_DIR/tmp/term.out" 2>&1 &
   local rpid=$!
 
@@ -2389,7 +2407,8 @@ EOF
   [[ -n "${HARNESS_TEST_ROOTFS:-}" ]] && extra=(--images "$BUNDLE_DIR")
 
   set -m
-  TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" \
+  TMPDIR="$TEST_DAEMON_DIR/tmp" HARNESS_FAILED_LOGS_DIR="$EXPECTED_FAIL_LOGS_DIR" \
+    HARNESS_SCENARIOS_DIR="$SCENARIOS_TMP" \
     bash "$HARNESS_DIR/run.sh" "${extra[@]}" slow-int should-not-run >"$TEST_DAEMON_DIR/tmp/int.out" 2>&1 &
   local rpid=$!
   set +m
@@ -2596,8 +2615,12 @@ EOF
 
 TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/kx-testroot.XXXXXX")"
 SCENARIOS_TMP="$TEST_ROOT/scenarios"
-export HARNESS_FAILED_LOGS_DIR="$TEST_ROOT/failed-logs"
-mkdir -p "$HARNESS_FAILED_LOGS_DIR"
+# F23: Keep expected-failure logs under TEST_ROOT without overwriting any
+# caller-configured HARNESS_FAILED_LOGS_DIR (such as CI's artifact directory).
+EXPECTED_FAIL_LOGS_DIR="$TEST_ROOT/expected-failed-logs"
+mkdir -p "$EXPECTED_FAIL_LOGS_DIR"
+# shellcheck disable=SC2031 # subshell overrides in individual tests are intentional
+expect_eq "f23_suite_init: caller HARNESS_FAILED_LOGS_DIR preserved" "$CALLER_FAILED_LOGS_DIR" "${HARNESS_FAILED_LOGS_DIR:-}"
 
 test_run_sh_refuses_an_empty_docker_host
 test_a_forced_run_id_with_two_scenarios_is_refused
