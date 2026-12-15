@@ -212,5 +212,6 @@ aspire publish -o .kedgr
 kedgr deploy api -e dev --version sha256:<digest>
 ```
 
-The Go [release workflow](../.github/workflows/release.yml) still runs on any
-non-Markdown change, so a .NET-only change also publishes a Go image.
+The Go [release workflow](../.github/workflows/release.yml) only runs when
+`todo/**` or its release/CI workflows change (Markdown alone does not), so a
+.NET-only change does not publish a Go image.

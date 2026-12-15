@@ -101,10 +101,10 @@ The integration tests drop and recreate the todo tables: use a throwaway databas
 
 ## Versions and releases
 
-Every push to `main` that changes something other than Markdown runs the tests
-and, when they pass, publishes a release named **`v1.0.N`**, where `N` is the
-number of that run of the Release workflow (`v1.0.1`, `v1.0.2`, ...). Nobody
-tags by hand. The workflow:
+Every push to `main` that changes `todo/**` or the release/CI workflows (and
+is not only Markdown) runs the tests and, when they pass, publishes a release
+named **`v1.0.N`**, where `N` is the number of that run of the Release workflow
+(`v1.0.1`, `v1.0.2`, ...). Nobody tags by hand. The workflow:
 
 - builds the image for `linux/amd64` and `linux/arm64` and pushes
   `ghcr.io/fredimachado/todo-api` with the tags `v1.0.N`, `latest` and
