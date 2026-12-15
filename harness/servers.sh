@@ -84,10 +84,13 @@ _server_capture_diag() {
 _server_wait() {
   local name="$1" limit="$2" what="$3"
   shift 3
-  local i
-  for ((i = 0; i < limit; i++)); do
+  local deadline=$((SECONDS + limit))
+  while true; do
     if "$@" >/dev/null 2>&1; then
       return 0
+    fi
+    if (( SECONDS >= deadline )); then
+      break
     fi
     sleep 1
   done

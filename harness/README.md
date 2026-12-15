@@ -16,18 +16,27 @@ machine.
   scenario child, waits for its container cleanup to finish, and starts no
   further scenario.
 - **No tags or loads on the caller's daemon.** The runner image is built with
-  `docker build --iidfile` and no `-t`, and run by image ID. On machines with
-  internet it builds `harness/runner/Dockerfile` (base pinned by digest). On
-  offline machines it builds `harness/runner/Dockerfile.rootfs` (`FROM scratch`,
-  `ADD rootfs.tar /`) with `--network=none`. Before building, `run.sh` records
-  existing image IDs; after the run, it removes the runner image by ID without
-  `--force` only if this invocation's build created it (pre-existing images are
-  never touched, and an in-use refusal is reported without failing the run).
+  `docker build --iidfile --label kedgr-examples.harness.build=<token>` and no
+  `-t`, and run by image ID. On machines with internet it builds
+  `harness/runner/Dockerfile` (base pinned by digest). On offline machines it
+  builds `harness/runner/Dockerfile.rootfs` (`FROM scratch`, `ADD rootfs.tar /`)
+  with `--network=none`. Because the per-invocation label makes the image ID
+  unique to this invocation, concurrent runs never share or remove each other's
+  image. After the run (also on signal, unless `--keep` is set), `run.sh`
+  inspects the image label and removes only its own image with
+  `docker rmi --no-prune` (never `--force`), failing non-zero if inspection or
+  removal fails.
+- **Bounded waits.** Every host-side Docker client call and readiness loop is
+  bounded by elapsed time (`HARNESS_CREATE_TIMEOUT=120`,
+  `HARNESS_SETTLE_TIMEOUT=30`, `HARNESS_PROBE_TIMEOUT=10`,
+  `HARNESS_RM_TIMEOUT=60`, `HARNESS_DOCKERD_TIMEOUT=60`,
+  `HARNESS_CHILD_CLEANUP_TIMEOUT=90`).
 - **Failed-run diagnostics.** When a run fails (without `--keep`), `run_cleanup`
-  captures the runner's `docker logs` and saves `/logs` into a private (`0700`)
-  directory under `HARNESS_FAILED_LOGS_DIR` (default `${TMPDIR:-/tmp}`),
-  printing `Failed run logs saved: <path>` to stderr. Passing runs leave no
-  log directory behind.
+  collects the runner's `docker logs` and `/logs` on a best-effort basis into a
+  private (`0700`) directory under `HARNESS_FAILED_LOGS_DIR` (default
+  `${TMPDIR:-/tmp}`), printing `Failed run logs saved: <path>` only if the copy
+  succeeded. Diagnostic failures are reported and never block container or
+  volume removal. Passing runs leave no log directory behind.
 - **Private Docker client config and builder fallback.** `outer_env` requires
   `DOCKER_HOST` to be set (it never reads contexts from `~/.docker/config.json`)
   and points `DOCKER_CONFIG` and `HOME` at empty per-run directories. When

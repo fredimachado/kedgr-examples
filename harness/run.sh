@@ -67,19 +67,21 @@ if [[ -n "$HARNESS_BUNDLE_DIR" ]]; then
 fi
 
 BUILD_TMP="$(mktemp -d "${TMPDIR:-/tmp}/kx-build.XXXXXX")"
-BEFORE_IMAGES_FILE="$BUILD_TMP/images-before.txt"
+BUILD_TOKEN="$(rand_hex 16)"
 IMAGE_ID=""
 CURRENT_CHILD=""
 INTERRUPTED=0
 INTERRUPT_RC=0
+SIGNAL_COUNT=0
 
 # shellcheck disable=SC2329 # invoked by EXIT trap
 run_sh_exit() {
   local st=$?
+  set +e
   trap '' INT TERM
   trap - EXIT
-  if [[ -n "$IMAGE_ID" && -f "$BEFORE_IMAGES_FILE" ]]; then
-    runner_image_cleanup "$IMAGE_ID" "$BEFORE_IMAGES_FILE"
+  if [[ -n "$IMAGE_ID" && "$HARNESS_KEEP" -eq 0 ]]; then
+    runner_image_cleanup "$IMAGE_ID" "$BUILD_TOKEN" || st=1
   fi
   rm -rf -- "$BUILD_TMP"
   exit "$st"
@@ -89,20 +91,23 @@ trap run_sh_exit EXIT
 # shellcheck disable=SC2329 # invoked by INT/TERM traps
 on_signal() {
   local code="$1"
-  if [[ "$INTERRUPTED" -eq 0 ]]; then
+  SIGNAL_COUNT=$((SIGNAL_COUNT + 1))
+  if [[ "$SIGNAL_COUNT" -eq 1 ]]; then
     INTERRUPTED=1
     INTERRUPT_RC="$code"
     if [[ -n "$CURRENT_CHILD" ]]; then
       kill -TERM "$CURRENT_CHILD" 2>/dev/null || true
     fi
+  else
+    printf 'harness: received signal #%d while waiting for child %s cleanup\n' \
+      "$SIGNAL_COUNT" "${CURRENT_CHILD:-none}" >&2
   fi
 }
 trap 'on_signal 130' INT
 trap 'on_signal 143' TERM
 
 outer_env "$BUILD_TMP"
-runner_image_record_before "$BEFORE_IMAGES_FILE"
-IMAGE_ID="$(runner_image "$HARNESS_BUNDLE_DIR")"
+IMAGE_ID="$(runner_image "$HARNESS_BUNDLE_DIR" "$BUILD_TOKEN")"
 
 overall=0
 for scenario in "${SCENARIOS[@]}"; do
@@ -116,14 +121,39 @@ for scenario in "${SCENARIOS[@]}"; do
   CURRENT_CHILD=$!
 
   rc=0
-  # Wait until the child has truly exited, even if repeated signals interrupt wait (F5).
+  cleanup_deadline=0
+  # Wait until the child exits; once interrupted, bound the wait by
+  # HARNESS_CHILD_CLEANUP_TIMEOUT and never ignore repeated signals (F5).
   while true; do
-    set +e
-    wait "$CURRENT_CHILD"
-    rc=$?
-    set -e
-    if ! kill -0 "$CURRENT_CHILD" 2>/dev/null; then
-      break
+    if [[ "$INTERRUPTED" -eq 0 ]]; then
+      set +e
+      wait "$CURRENT_CHILD"
+      rc=$?
+      set -e
+      if ! kill -0 "$CURRENT_CHILD" 2>/dev/null; then
+        break
+      fi
+      cleanup_deadline=$((SECONDS + HARNESS_CHILD_CLEANUP_TIMEOUT))
+    else
+      if [[ "$cleanup_deadline" -eq 0 ]]; then
+        cleanup_deadline=$((SECONDS + HARNESS_CHILD_CLEANUP_TIMEOUT))
+      fi
+      if ! kill -0 "$CURRENT_CHILD" 2>/dev/null; then
+        set +e
+        wait "$CURRENT_CHILD"
+        rc=$?
+        set -e
+        break
+      fi
+      if (( SECONDS >= cleanup_deadline )); then
+        printf 'harness: child %s did not finish cleanup within %ss; terminating\n' \
+          "$CURRENT_CHILD" "$HARNESS_CHILD_CLEANUP_TIMEOUT" >&2
+        kill -KILL "$CURRENT_CHILD" 2>/dev/null || true
+        wait "$CURRENT_CHILD" 2>/dev/null || true
+        INTERRUPT_RC=1
+        break
+      fi
+      sleep 0.1
     fi
   done
   CURRENT_CHILD=""

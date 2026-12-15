@@ -72,17 +72,27 @@ expect_not_contains() {
   fi
 }
 
-wait_until() {
-  local limit="$1" what="$2"
-  shift 2
-  local i
-  for ((i = 0; i < limit; i++)); do
+# wait_until_ok SECONDS CMD...: poll CMD until it succeeds or SECONDS of elapsed
+# wall-clock time pass. Returns 0 on success, 1 on timeout (never calls die).
+wait_until_ok() {
+  local limit="$1"
+  shift
+  local deadline=$((SECONDS + limit))
+  while true; do
     if "$@"; then
       return 0
     fi
+    if (( SECONDS >= deadline )); then
+      return 1
+    fi
     sleep 1
   done
-  die "timed out waiting for $what"
+}
+
+wait_until() {
+  local limit="$1" what="$2"
+  shift 2
+  wait_until_ok "$limit" "$@" || die "timed out waiting for $what"
 }
 
 finish() {
