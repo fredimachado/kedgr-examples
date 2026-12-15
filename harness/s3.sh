@@ -42,7 +42,9 @@ _s3_request() (
     ' "$headers")" || die 's3_get: missing or duplicate Content-Range'
     [[ "$content_range" =~ ^bytes\ $first-$last/([0-9]+)$ ]] || die 's3_get: mismatched Content-Range'
     total="${BASH_REMATCH[1]}"
-    [[ "${#total}" -le 18 ]] && (( 10#$total > last )) || die 's3_get: invalid Content-Range total'
+    if [[ "${#total}" -gt 18 ]] || (( 10#$total <= last )); then
+      die 's3_get: invalid Content-Range total'
+    fi
     [[ "$(wc -c < "$body")" -eq $((last - first + 1)) ]] || die 's3_get: wrong range byte count'
   fi
   # Status, headers and length are checked before exposing any object bytes.

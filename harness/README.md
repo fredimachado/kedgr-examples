@@ -208,8 +208,11 @@ F32 found that a bucket outside `us-east-1` needs a
 `s3_make_bucket` sends that body. Signed GETs send the empty-payload SHA-256
 header explicitly, which Debian curl 7.88 requires. Listings reject HTTP
 failures, truncation, unreadable XML, mismatched key counts and escaped keys.
-The parser supports plain XML text keys; unsupported keys are errors.
-`s3_get` checks for status 200 or 206 before writing the body to stdout.
+The parser supports plain XML text keys and requires complete `Contents` records
+with exactly one `Key` each; unsupported keys or malformed records are errors.
+`s3_get` requires status 200 for a full GET. A range requires status 206, a
+matching `Content-Range` and exactly the requested number of bytes. These
+checks finish before any body is written to stdout.
 
 A fresh fixture reaches the S3 service through an SSH reverse forward:
 
