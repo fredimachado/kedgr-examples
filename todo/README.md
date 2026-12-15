@@ -328,10 +328,12 @@ secrets; curl reads its credentials from stdin too.
    kedgr config show -e stage --origin
    kedgr config validate -e dev
    kedgr config validate -e prod
-   (umask 077; kedgr setup --project todo -e stage --server stage1 --json > stage-setup.json)
-   KEDGR_TODO_STAGE_TOKEN=$(jq -er '.token' stage-setup.json)
+   SETUP_REPORT=$(mktemp)
+   chmod 600 "$SETUP_REPORT"
+   kedgr setup --project todo -e stage --server stage1 --json > "$SETUP_REPORT"
+   KEDGR_TODO_STAGE_TOKEN=$(jq -er '.token' "$SETUP_REPORT")
    export KEDGR_TODO_STAGE_TOKEN
-   KEY_FILE=$(jq -er '.key_copy' stage-setup.json)
+   KEY_FILE=$(jq -er '.key_copy' "$SETUP_REPORT")
    test -f "$KEY_FILE" && test "$(stat -c %a "$KEY_FILE")" = 600
    KEY_ID=$(kedgr doctor --project todo -e stage --json | jq -er '.key_id')
    test "$(basename "$KEY_FILE")" = "kedgr.todo.stage.${KEY_ID}.key"
@@ -379,9 +381,9 @@ secrets; curl reads its credentials from stdin too.
    kedgr restore "$MAIN_DB_KEY" --exec postgres --service postgres --project todo -e stage -- \
      pg_restore -U todo -d todo_check --no-owner --exit-on-error
    read -r -p 'Saved todo numeric ID: ' TODO_ID
-   [[ "$TODO_ID" =~ ^[0-9]+$ ]]
-   kedgr exec postgres --service postgres --project todo -e stage -- \
-     psql -U todo -d todo_check -Atc "select id,title from todos where id=$TODO_ID"
+   [[ "$TODO_ID" =~ ^[0-9]+$ ]] && \
+     kedgr exec postgres --service postgres --project todo -e stage -- \
+       psql -U todo -d todo_check -Atc "select id,title from todos where id=$TODO_ID"
    ```
 
    The scenario checks the exact saved ID and title. An encrypted `main-db`
