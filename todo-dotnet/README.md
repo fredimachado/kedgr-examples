@@ -176,15 +176,19 @@ cd todo-dotnet/AppHost
 aspire deploy -o .kedgr
 ```
 
-To roll back the api image and restore its previous schema state:
+To revert the api's latest recorded migration:
 
 ```powershell
 kedgr rollback api -e dev --revert-schema
 ```
 
-Schema rollback requires an `admin` token and can delete data. Kedgr runs
-`migrate down-to <target>` from the image being rolled back from. A target of
-`none` drops the `todos` table and every row. Review the target before running it.
+Schema rollback requires an `admin` token and can delete data. Before running
+it, use `kedgr history api -e dev` to inspect the latest recorded migration's
+`schema_before`. Kedgr uses that value as the target and runs
+`migrate down-to <target>` from that migration's image. It rolls back the service
+image first when needed. If the previous image is already serving after a failed
+rollout, Kedgr reverts the schema without another image rollback. A target of
+`none` drops the `todos` table and every row.
 
 Deploy an image built from this commit or later with this manifest. Images
 built before `migrate version` existed start their web server when given that
