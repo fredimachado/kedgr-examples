@@ -62,21 +62,26 @@ mount in a Compose app requires an **`admin` token** (see the Kedgr
 The S3 endpoint is reached over HTTPS from other servers
 (`https://10.0.0.8:9000`). On your own machine, create a private CA and a
 serving certificate with the ops server's private IP as an IP Subject
-Alternative Name:
+Alternative Name. Start in the repository root; the subshell returns you there
+when certificate creation finishes:
 
 ```bash
+(
+umask 077
 mkdir -p ops-ca && chmod 700 ops-ca
-cd ops-ca
+cd ops-ca || exit 1
+printf '[req]\ndistinguished_name=dn\n[dn]\n' > ca.cnf
 
 # 1. Private CA (keep ca.key on your machine — never copy it to ops1)
 openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
-  -subj "/CN=ops-CA" \
+  -subj "/CN=ops-CA" -config ca.cnf \
+  -addext "subjectKeyIdentifier=hash" \
   -addext "basicConstraints=critical,CA:TRUE" \
   -addext "keyUsage=critical,keyCertSign,cRLSign" \
   -keyout ca.key -out ca.crt
 
 # 2. Serving key and certificate for 10.0.0.8 (replace with your ops1 IP)
-openssl req -new -newkey rsa:2048 -nodes -subj "/CN=ops1" \
+openssl req -new -newkey rsa:2048 -nodes -subj "/CN=ops1" -config ca.cnf \
   -keyout server.key -out server.csr
 cat > server.ext <<'EOF'
 subjectAltName=IP:10.0.0.8
@@ -87,13 +92,14 @@ EOF
 openssl x509 -req -days 365 -in server.csr \
   -CA ca.crt -CAkey ca.key -CAcreateserial \
   -extfile server.ext -out server.crt
+)
 ```
 
 Copy **only** `server.crt` and `server.key` to `/etc/ops-s3/certs` on `ops1`:
 
 ```bash
 ssh ops@10.0.0.8 'sudo install -d -m 755 /etc/ops-s3/certs'
-scp server.crt server.key ops@10.0.0.8:/tmp/
+scp ops-ca/server.crt ops-ca/server.key ops@10.0.0.8:/tmp/
 ssh ops@10.0.0.8 '
   sudo install -m 644 -o root -g root /tmp/server.crt /etc/ops-s3/certs/server.crt
   sudo install -m 600 -o root -g root /tmp/server.key /etc/ops-s3/certs/server.key
@@ -109,7 +115,7 @@ example `stage1` for `todo`), install `ca.crt` into the system trust store
 trusted:
 
 ```bash
-scp ca.crt ops@10.0.0.7:/tmp/ops-ca.crt
+scp ops-ca/ca.crt ops@10.0.0.7:/tmp/ops-ca.crt
 ssh ops@10.0.0.7 '
   sudo install -m 644 /tmp/ops-ca.crt /usr/local/share/ca-certificates/ops-ca.crt
   rm -f /tmp/ops-ca.crt
@@ -193,11 +199,12 @@ printf '%s\n' "$HOOK_TOKEN" | kedgr secret set HOOK_TOKEN -e prod
 printf '%s\n' "http://10.0.0.8:8090/hook" | kedgr secret set ALERT_WEBHOOK_URL -e prod
 printf '%s\n' "Authorization=Bearer%20${HOOK_TOKEN}" | kedgr secret set ALERT_WEBHOOK_HEADERS -e prod
 kedgr secret set GHCR_TOKEN -e prod --registry ghcr.io
-kedgr secret list -e prod
+kedgr secret list -e prod --manifest-dir .kedgr
 ```
 
-Confirm `kedgr secret list -e prod` reports no missing secrets and shows
-`GHCR_TOKEN` bound to `ghcr.io`.
+Use the explicit `--manifest-dir .kedgr` to check completeness against the
+manifest. A complete set ends with `every secret the manifest needs is stored`.
+The listing also shows `name: GHCR_TOKEN` with `registry: ghcr.io`.
 
 ### Step 4. Deploy `otel`, `s3` and `alerts`
 
@@ -229,12 +236,16 @@ the container requires `--allow-recreate` and an `admin` token.
 Check S3 over TLS using the private CA certificate:
 
 ```bash
-curl -fsS --cacert ../ops-ca/ca.crt \
+curl --config - -fsS --cacert ../ops-ca/ca.crt \
   --aws-sigv4 "aws:amz:us-east-1:s3" \
-  --user "${S3_KEY}:${S3_SECRET}" \
   -H 'x-amz-content-sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855' \
-  https://10.0.0.8:9000/
+  https://10.0.0.8:9000/ <<EOF
+user = "${S3_KEY}:${S3_SECRET}"
+EOF
 ```
+
+The configuration on stdin keeps the S3 keys off curl's command line. The
+generated keys contain only alphanumeric or hex characters.
 
 Verify webhook authentication (`401` without a token, `204` with it), send a
 test alert through Kedgr, and read the inbox:
@@ -243,10 +254,11 @@ test alert through Kedgr, and read the inbox:
 curl -s -o /dev/null -w '%{http_code}\n' -X POST \
   -H 'Content-Type: application/json' --data '{"kind":"probe","text":"noauth"}' \
   http://10.0.0.8:8090/hook
-curl -s -o /dev/null -w '%{http_code}\n' -X POST \
-  -H "Authorization: Bearer ${HOOK_TOKEN}" \
+curl --config - -s -o /dev/null -w '%{http_code}\n' -X POST \
   -H 'Content-Type: application/json' --data '{"kind":"probe","text":"ok"}' \
-  http://10.0.0.8:8090/hook
+  http://10.0.0.8:8090/hook <<EOF
+header = "Authorization: Bearer ${HOOK_TOKEN}"
+EOF
 
 kedgr alerts test -e prod
 curl -fsS http://10.0.0.8:8090/alerts.json
@@ -260,7 +272,7 @@ for `kedgr.operation.id`, `kedgr.project`, `kedgr.app` and
 `kedgr.operation.kind` in the detailed debug output):
 
 ```bash
-ssh ops@10.0.0.8 'docker logs "$(docker ps -q --filter label=com.docker.compose.project=ops-prod-otel)"'
+ssh ops@10.0.0.8 'sudo docker logs "$(sudo docker ps -q --filter label=com.docker.compose.project=ops-prod-otel)"'
 ```
 
 Confirm standalone `ops` has no peer checks configured or reported:
