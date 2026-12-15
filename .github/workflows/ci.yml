@@ -147,7 +147,7 @@ jobs:
           POSTGRES_USER: todo
           POSTGRES_PASSWORD: ci-only
           REDIS_PASSWORD: ci-only
-          TODO_API_IMAGE: ghcr.io/fredimachado/todo-api:ci-only
+          TODO_API_IMAGE: ghcr.io/fredimachado/todo-api@sha256:0000000000000000000000000000000000000000000000000000000000000000
         run: |
           docker compose -f todo/compose.dev.yml config --quiet
           docker compose -f todo/.kedgr/deploy/postgres.yml config --quiet

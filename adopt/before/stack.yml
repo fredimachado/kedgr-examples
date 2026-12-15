@@ -3,7 +3,7 @@
 #   docker stack deploy -c before/stack.yml tasks
 services:
   api:
-    image: ${TODO_API_IMAGE}        # a tag; docker stack deploy pins the digest
+    image: ${TODO_API_IMAGE}        # tagless repo@sha256:... digest for Kedgr v3.0.0 adoption
     environment:
       DB_HOST: tasks-db
       DB_PORT: "5432"

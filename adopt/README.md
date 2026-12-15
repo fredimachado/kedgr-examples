@@ -67,10 +67,14 @@ replaced by the server's static private address):
 docker swarm init --advertise-addr 10.0.0.9
 docker network create --driver overlay --attachable tasks_net
 
-# 2. Existing passwords and image tag (keep passwords out of shell history)
+# 2. Existing passwords and tagless image digest (keep passwords out of shell history)
 export POSTGRES_PASSWORD='...'
 export REDIS_PASSWORD='...'
-export TODO_API_IMAGE='ghcr.io/fredimachado/todo-api:v1.0.1'
+# Resolve the release tag to its tagless digest before deploying the stack
+# (or read the Digest line from `docker buildx imagetools inspect ghcr.io/fredimachado/todo-api:v1.0.1`):
+docker pull ghcr.io/fredimachado/todo-api:v1.0.1
+export TODO_API_IMAGE=$(docker image inspect ghcr.io/fredimachado/todo-api:v1.0.1 --format '{{index .RepoDigests 0}}')
+# TODO_API_IMAGE is now ghcr.io/fredimachado/todo-api@sha256:<digest>
 
 # 3. Start Postgres and Redis with the same Compose file Kedgr will use later
 docker compose -p tasksdata -f .kedgr/deploy/data.yml up -d
@@ -92,15 +96,26 @@ docker run --rm --network tasks_net \
 docker stack deploy -c before/stack.yml tasks
 ```
 
-`docker stack deploy` resolves the image tag and pins its digest on the
-Swarm service `tasks_api`. Confirm the API is healthy and write a todo row
-before Kedgr touches the server:
+Confirm the Swarm service `tasks_api` stored the **tagless** digest
+(`ghcr.io/fredimachado/todo-api@sha256:...`, with no `:v1.0.1` before `@`),
+check that the API is healthy, write a todo row, and record the Postgres and
+Redis container IDs before Kedgr touches the server:
 
 ```bash
+docker service inspect tasks_api --format '{{.Spec.TaskTemplate.ContainerSpec.Image}}'
 curl -fsS http://127.0.0.1:8080/health
 curl -fsS -X POST http://127.0.0.1:8080/api/todos -d '{"title":"created before adoption"}'
 curl -fsS http://127.0.0.1:8080/api/todos
+docker ps --filter label=com.docker.compose.project=tasksdata \
+  --format '{{.Label "com.docker.compose.service"}} {{.ID}}'
 ```
+
+> **Note (Kedgr v3.0.0):** A Swarm service started from a tagged reference
+> (`repo:tag`) retains the tag when Docker pins the digest
+> (`repo:tag@sha256:...`), and Kedgr v3.0.0 refuses `--version` for it with
+> `adoption selector must match the running digest` (a Kedgr issue is tracked
+> to accept tagged pins). Deploying the stack from the tagless
+> `repo@sha256:...` reference avoids that mismatch.
 
 ## Take over with Kedgr
 
@@ -204,16 +219,16 @@ Each `secret set` reads the value at a hidden prompt (or from standard input).
 
 ### Step 3. Remove the published port from `tasks_api`
 
-Read the pinned image reference that `docker stack deploy` recorded on the
-server:
+Verify the running service image on the server is a tagless pinned digest
+(`ghcr.io/fredimachado/todo-api@sha256:...`):
 
 ```bash
 docker service inspect tasks_api --format '{{.Spec.TaskTemplate.ContainerSpec.Image}}'
 ```
 
-Take the `sha256:...` digest from that output. Kedgr requires the running
-service to use a pinned digest from `ghcr.io/fredimachado/todo-api`, and
-`deploy --adopt` takes that digest in `--version`.
+Take the `sha256:...` digest from that output and pass it to `--version` below.
+Kedgr v3.0.0 requires the running service to use a tagless pinned digest from
+`ghcr.io/fredimachado/todo-api` so `--version sha256:...` matches it.
 
 While `tasks_api` still publishes port `8080`, previewing adoption is refused
 without changing anything:
@@ -279,8 +294,16 @@ kedgr ps -e prod
 ```
 
 Kedgr records a release for each app without touching any running container,
-service or volume. From here on, follow the one-writer rule: stop deploying
-these apps with `docker stack` and `docker compose`.
+service or volume. Confirm on the server that the Postgres and Redis container
+IDs match the ones you recorded before adoption:
+
+```bash
+docker ps --filter label=com.docker.compose.project=tasksdata \
+  --format '{{.Label "com.docker.compose.service"}} {{.ID}}'
+```
+
+From here on, follow the one-writer rule: stop deploying these apps with
+`docker stack` and `docker compose`.
 
 ### Step 6. Run the first real deploy of `api`
 
@@ -300,8 +323,15 @@ roll back with:
 kedgr rollback api -e prod
 ```
 
-Confirm the Compose containers were not recreated and the todo row written
-before adoption is still in Postgres:
+Confirm on the server that the Postgres and Redis container IDs still match the
+ones recorded before adoption (neither Compose container was recreated):
+
+```bash
+docker ps --filter label=com.docker.compose.project=tasksdata \
+  --format '{{.Label "com.docker.compose.service"}} {{.ID}}'
+```
+
+Separately, confirm the todo row written before adoption is still in Postgres:
 
 ```bash
 kedgr exec data -e prod --service postgres -- psql -U tasks -d tasks -c "select count(*) from todos"
@@ -329,9 +359,12 @@ run the same command.
   hosts or sysctls, a non-default isolation mode or a non-replicated mode.
 - **Single shared network.** The service's only attached network must be the
   shared attachable overlay (`tasks_net`).
-- **Pinned image digest.** The live Swarm service must run a pinned digest
-  from the manifest's configured repository (`ghcr.io/fredimachado/todo-api`),
-  and `--adopt` takes that `sha256:...` digest in `--version`.
+- **Pinned image digest.** In Kedgr v3.0.0, the live Swarm service must run a
+  tagless pinned digest from the manifest's configured repository
+  (`ghcr.io/fredimachado/todo-api@sha256:...`), and `--adopt` takes that
+  `sha256:...` digest in `--version`. A service started from a tagged reference
+  retains `:tag@sha256:...`, which v3.0.0 refuses with
+  `adoption selector must match the running digest`.
 - **Keep `project_name` exact.** Without `project_name: tasksdata`, Kedgr
   would derive `tasks-prod-data` and create a new, empty
   `tasks-prod-data_pgdata` volume beside the existing one — the mistake that
