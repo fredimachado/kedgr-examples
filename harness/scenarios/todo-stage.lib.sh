@@ -104,6 +104,25 @@ _todo_stage_peer_ok() {
   jq -e '[.[] | select(.name == "peer:todo")] | length == 1 and .[0].state == "ok"' <<<"$checks" >/dev/null
 }
 
+_todo_stage_telemetry_record() {
+  local logs=$1 op_id=$2
+  awk -v id="$op_id" '
+    function check_record() {
+      if (index(rec,"kedgr.operation.id: Str(" id ")") && index(rec,"kedgr.project: Str(todo)") &&
+          index(rec,"kedgr.environment: Str(stage)") && index(rec,"kedgr.app: Str(api)") &&
+          index(rec,"kedgr.operation.kind: Str(deploy)") && index(rec,"kedgr.operation.state: Str(succeeded)")) {
+        printf "%s",rec; found=1
+      }
+    }
+    /^LogRecord #[0-9]+/ {if(active) check_record(); active=1; rec=$0 "\n"; next}
+    /^(ResourceLog|ScopeLogs|ResourceMetrics|ScopeMetrics)/ {
+      if(active) check_record(); active=0; rec=""; next
+    }
+    active {rec=rec $0 "\n"}
+    END {if(active) check_record(); exit !found}
+  ' <<<"$logs"
+}
+
 ops_watch_todo() {
   local addr=$1 entry canonical resolved expected cfg applied clean health
   entry=$(jq -er '.projects.todo.environments.stage.url' "$KEDGR_CONFIG") || die 'missing todo CLI URL'

@@ -67,6 +67,7 @@ test_volume_restore_safety() {
   if out=$(k_env todo stage restore "$DUMPS_KEY" --into "$live" 2>&1); then
     die 'restore into live volume unexpectedly succeeded'
   fi
+  [[ "$out" == *'target volume already exists; choose an unused name'* ]] || die "unexpected live-volume refusal: $out"
   printf 'live volume restore refused: %s\n' "$out"
   after=$(server_root stage1 docker volume inspect --format '{{.Name}}|{{.CreatedAt}}' "$live") || die 'live volume inspect after refusal failed'
   _todo_stage_equal 'restore never recreates the live volume' "$before" "$after"
@@ -181,11 +182,7 @@ _todo_stage_alerts_ready() {
 _todo_stage_telemetry_ready() {
   local cid=$1 logs
   logs=$(server_ssh ops1 "docker logs '$cid' 2>&1") || return 1
-  awk -v id="$V2_OP_ID" 'BEGIN {RS="LogRecord #"}
-    index($0,"kedgr.operation.id: Str(" id ")") && index($0,"kedgr.project: Str(todo)") &&
-    index($0,"kedgr.environment: Str(stage)") && index($0,"kedgr.app: Str(api)") &&
-    index($0,"kedgr.operation.kind: Str(deploy)") && index($0,"kedgr.operation.state: Str(succeeded)") {print; found=1}
-    END {exit !found}' <<<"$logs" > "$HOME/todo-v2-otel.log"
+  _todo_stage_telemetry_record "$logs" "$V2_OP_ID" > "$HOME/todo-v2-otel.log"
 }
 
 test_observability() {

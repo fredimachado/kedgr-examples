@@ -103,6 +103,31 @@ test_ops_watch_todo_rejects_stale_ok() {
   done
 }
 
+test_telemetry_requires_one_complete_record() {
+  if ! declare -F _todo_stage_telemetry_record >/dev/null; then
+    expect_code 'telemetry: record matcher exists' 0 1 'record matcher missing'
+    return
+  fi
+  local valid fault logs rc
+  valid=$'LogRecord #0\nkedgr.operation.id: Str(op-v2)\nkedgr.project: Str(todo)\nkedgr.environment: Str(stage)\nkedgr.app: Str(api)\nkedgr.operation.kind: Str(deploy)\nkedgr.operation.state: Str(succeeded)\n'
+  for fault in none split metrics wrong-state; do
+    logs=$valid
+    case "$fault" in
+      split) logs=${valid/kedgr.project:/$'LogRecord #1\nkedgr.project:'} ;;
+      metrics) logs=${valid/kedgr.project:/$'ResourceMetrics #0\nkedgr.project:'} ;;
+      wrong-state) logs=${valid/succeeded/failed} ;;
+    esac
+    rc=0
+    _todo_stage_telemetry_record "$logs" op-v2 >/dev/null || rc=$?
+    if [[ "$fault" == none ]]; then
+      expect_code 'telemetry: complete v2 record matches' 0 "$rc" ''
+    else
+      expect_code "telemetry: rejects $fault evidence" 1 "$((rc != 0))" ''
+    fi
+  done
+}
+
 test_ops_watch_todo_changes_address
 test_ops_watch_todo_rejects_stale_ok
+test_telemetry_requires_one_complete_record
 finish
