@@ -31,8 +31,10 @@ _s3_request() {
     rm -f -- "$body"
     die "S3: unexpected HTTP status $code (expected $want)"
   fi
-  cat -- "$body"
+  local rc=0
+  cat -- "$body" || rc=$?
   rm -f -- "$body"
+  return "$rc"
 }
 
 s3_make_bucket() {
