@@ -4,13 +4,10 @@ using System.Text.Json.Serialization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.FileProviders;
 
-if (args is ["migrate"])
+if (args is ["migrate", .. var migrateArguments])
 {
-    var migrateConfig = new ConfigurationBuilder()
-        .AddEnvironmentVariables()
-        .AddCommandLine(args)
-        .Build();
-    return await MigrateCommand.RunAsync(migrateConfig, CancellationToken.None);
+    var migrateConfig = new ConfigurationBuilder().AddEnvironmentVariables().Build();
+    return await MigrateCommand.RunAsync(migrateArguments, migrateConfig, CancellationToken.None);
 }
 
 var builder = WebApplication.CreateBuilder(args);
