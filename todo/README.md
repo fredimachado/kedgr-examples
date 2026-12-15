@@ -466,6 +466,417 @@ secrets; curl reads its credentials from stdin too.
    in the ops README: uncomment its todo peer line and run `kedgr apply -e prod`
    from `ops`, now that todo's agent answers from `ops1`.
 
+## Move stage to another server
+
+Continue in the same Bash terminal in `todo`, with the stage token, `KEY_FILE`,
+`KEY_ID`, `TODO_ROW`, `TODO_ID` and `MAIN_DB_KEY` from above. These commands use
+a Linux or WSL operator shell. Keep ops at `10.0.0.8` and the original stage
+server at `10.0.0.7`; this example moves stage to `10.0.0.9`. Replace these
+placeholder addresses with yours.
+
+Provision the destination yourself: Linux with systemd, passwordless sudo for
+`ops`, Docker already running, and private connectivity to ops. Its root Docker
+client must be able to pull the saved API reference. The harness supplied a
+private registry through an SSH forward; it did not test your registry login.
+Set `KEDGR` to the absolute path of the checksum-verified v3.0.0 **Linux** binary
+for the destination, not a macOS or Windows CLI binary.
+
+1. Add a separate destination entry to your operator's `~/.ssh/config`, keeping
+   the old server reachable for the move and its later cleanup:
+
+   ```sshconfig
+   Host stage2
+     HostName 10.0.0.9
+     User ops
+   ```
+
+   Keep the todo manifest's existing `stage1` SSH/address entries at
+   `10.0.0.7` until the move succeeds. In your `todo` terminal:
+
+   ```bash
+   set -euo pipefail
+   umask 077
+   TODO_DIR="$PWD/.kedgr"
+   CLI_CONFIG=${KEDGR_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/kedgr/config.json}
+   read -r -p 'Absolute path to the released Linux kedgr binary: ' KEDGR
+   test -x "$KEDGR" || exit 1
+   RECOVERY_DIR=$(mktemp -d "$HOME/todo-stage-recovery.XXXXXX")
+   TODO_TITLE=$(jq -er '.title' <<<"$TODO_ROW")
+   RELEASE=$(kedgr history api --project todo -e stage --json |
+     jq -ce '[.[] | select(.id != null)][0] | {id,digest,tag,operation_id}')
+   API_REPO=ghcr.io/fredimachado/todo-api
+   API_REF=$(jq -er '.digest' <<<"$RELEASE")
+   API_DIGEST=${API_REF##*@}
+   [[ "$API_DIGEST" =~ ^sha256:[0-9a-f]{64}$ && "$API_REF" == "$API_REPO@$API_DIGEST" ]] || exit 1
+   scp ../ops-ca/ca.crt ops@10.0.0.9:/tmp/ops-ca.crt
+   ssh ops@10.0.0.9 '
+     set -eu
+     sudo install -m 644 /tmp/ops-ca.crt /usr/local/share/ca-certificates/ops-ca.crt
+     rm -f /tmp/ops-ca.crt
+     sudo update-ca-certificates
+   '
+   S3_STATUS=$(ssh ops@10.0.0.9 'curl -sS --max-time 10 -o /dev/null -w "%{http_code}" https://10.0.0.8:9000/')
+   test "$S3_STATUS" = 403 || exit 1
+   ssh ops@10.0.0.9 sudo docker pull "$API_REF"
+   ```
+
+   Certificate verification must succeed. The fixture's unsigned S3 request
+   returned `403`; that denial is separate from TLS verification. Pull the
+   complete `repository@sha256:…` reference, retaining the bare `API_DIGEST`
+   separately for the later deploy. Stop on any failed prerequisite.
+
+2. Preview, then move. Use the explicit destination and listen address even
+   though the manifest still names the old server:
+
+   ```bash
+   kedgr migrate --project todo -e stage --manifest-dir "$TODO_DIR" \
+     --host ops@10.0.0.9 --listen 10.0.0.9:7710 \
+     --binary "$KEDGR" --no-install-docker --json --dry-run > "$RECOVERY_DIR/move-dry.json"
+   jq -e '.ok == true' "$RECOVERY_DIR/move-dry.json" || exit 1
+   kedgr migrate --project todo -e stage --manifest-dir "$TODO_DIR" \
+     --host ops@10.0.0.9 --listen 10.0.0.9:7710 \
+     --binary "$KEDGR" --no-install-docker --json > "$RECOVERY_DIR/move.json"
+   jq -e '.ok == true' "$RECOVERY_DIR/move.json" || exit 1
+   jq -e '.projects.todo.environments.stage.url == "http://10.0.0.9:7710"' "$CLI_CONFIG" || exit 1
+   kedgr doctor --project todo -e stage --json
+   ```
+
+   The original stage token continues to work. The measured move copied both
+   Postgres volumes, with step detail `copied 2 volumes`. Migration handles the
+   handoff, but keeps the old stopped copy until cleanup.
+
+3. Now update the operator's address records and the existing `stage1` entry
+   in `todo/.kedgr/kedgr.stage.yml`. Keep this a single-server overlay; replace
+   its two old values rather than adding another server:
+
+   ```yaml
+   servers:
+     stage1:
+       ssh: ops@10.0.0.9
+       address: 10.0.0.9
+   ```
+
+   Next edit the already enabled peer in `ops/.kedgr/kedgr.prod.yml`:
+
+   ```yaml
+   peers: {todo: "http://10.0.0.9:7710"}
+   ```
+
+   Apply **from the ops project**, test the new URL **from ops**, then check
+   peers before removing anything. This subshell returns you to `todo`:
+
+   ```bash
+   (
+     cd ../ops || exit 1
+     kedgr apply --project ops -e prod --manifest-dir .kedgr --json || exit 1
+     kedgr apply --project ops -e prod --manifest-dir .kedgr --dry-run --json || exit 1
+     ssh ops@10.0.0.8 'curl -fsS --max-time 5 http://10.0.0.9:7710/healthz' || exit 1
+     kedgr checks --project ops -e prod --json |
+       jq -e 'any(.[]; .name == "peer:todo" and .state == "ok")'
+   ) || exit 1
+   kedgr checks --project todo -e stage --json |
+     jq -e 'any(.[]; .name == "peer:ops" and .state == "ok")' || exit 1
+   ```
+
+   Both measured peer edits reported `"peers: ~ todo"`; the subsequent dry run
+   reported `"changes": []`. Require those results and a successful fresh
+   health request, even if a cached peer row is already green. If the peer has
+   not reached `ok`, wait and check again before cleanup.
+
+4. Verify the original row through a temporary peek on the destination. These
+   commands start and remove the forward over SSH without changing your local
+   directory:
+
+   ```bash
+   PEEK=$(ssh ops@10.0.0.9 'sudo docker run -d --network todo-stage -p 127.0.0.1:8080:8080 alpine/socat TCP-LISTEN:8080,fork,reuseaddr TCP:api-web:8080')
+   if ! ssh ops@10.0.0.9 'curl -fsS --max-time 5 http://127.0.0.1:8080/health'; then
+     ssh ops@10.0.0.9 sudo docker rm -f "$PEEK"
+     printf '%s\n' 'Peek not ready; stop and retry this check before cleanup.' >&2
+     exit 1
+   fi
+   MOVED_ROWS=$(ssh ops@10.0.0.9 'curl -fsS --max-time 10 http://127.0.0.1:8080/api/todos')
+   ssh ops@10.0.0.9 sudo docker rm -f "$PEEK"
+   jq -e --argjson id "$TODO_ID" --arg title "$TODO_TITLE" \
+     '[.[] | select(.id == $id and .title == $title)] | length == 1' <<<"$MOVED_ROWS" || exit 1
+   ssh ops@10.0.0.7 'sudo docker ps'
+   ```
+
+   The harness polls peek readiness; the commands above stop if it is not
+   ready yet. Check the complete old server listing for no
+   running todo-stage workloads. Only after the row and peer checks pass:
+
+   ```bash
+   kedgr migrate --project todo -e stage --manifest-dir "$TODO_DIR" \
+     --cleanup --host ops@10.0.0.7 --json --dry-run
+   kedgr migrate --project todo -e stage --manifest-dir "$TODO_DIR" \
+     --cleanup --host ops@10.0.0.7 --json
+   kedgr doctor --project todo -e stage --json
+   ssh ops@10.0.0.8 'curl -fsS --max-time 5 http://10.0.0.9:7710/healthz'
+   ```
+
+   Require successful exits and `.ok: true` in both cleanup reports. Do not
+   pass installation flags to `--cleanup`. Keep the old address available
+   until cleanup finishes; the CLI must still name the new address afterward.
+
+## Rebuild the server from the ops backups
+
+This continues after the move, replacing `10.0.0.9` with `10.0.0.10`, while ops
+stays at `10.0.0.8`. It follows the v3.0.0 guide's
+[server rebuild](https://github.com/fredimachado/kedgr/blob/v3.0.0/docs/user-guide.md#step-15-rebuild-a-server)
+procedure. The saved key file contains the key bytes; its filename or key ID
+alone cannot recover the secrets.
+
+1. While the current server is healthy, keep a recovery checkpoint outside it.
+   Run from the same `todo` terminal. Keep the original application dump key
+   separately from the new agent-state snapshot key:
+
+   ```bash
+   test -r "$KEY_FILE" && test "$(stat -c %a "$KEY_FILE")" = 600 || exit 1
+   ssh ops@10.0.0.9 'sudo cat /etc/kedgr/agent.json' |
+     jq -er '.environments[] | select(.project == "todo" and .environment == "stage") | .state_dir'
+   kedgr history api --project todo -e stage --json |
+     jq -ce '[.[] | select(.id != null)][0] | {id,digest,tag,operation_id}' > "$RECOVERY_DIR/release.json"
+   test "$(jq -er '.digest' "$RECOVERY_DIR/release.json")" = "$API_REF" || exit 1
+   kedgr secret list --project todo -e stage --manifest-dir "$TODO_DIR" --json |
+     jq -c '[.secrets[].name] | sort' > "$RECOVERY_DIR/secret-names.json"
+   kedgr state-backup --project todo -e stage --json > "$RECOVERY_DIR/state.json"
+   jq -e '.status == "succeeded"' "$RECOVERY_DIR/state.json" || exit 1
+   SNAPSHOT_KEY=$(jq -er '.key' "$RECOVERY_DIR/state.json")
+   printf '%s\n' "$MAIN_DB_KEY" > "$RECOVERY_DIR/main-db-key"
+   printf '%s\n' "$TODO_ROW" > "$RECOVERY_DIR/todo-row.json"
+   printf '%s\n' "$KEY_ID" > "$RECOVERY_DIR/key-id"
+   ```
+
+   The measured state directory was
+   `/var/lib/kedgr/environments/todo/stage/state`, owned by `kedgr:kedgr`, mode
+   `700`. Confirm that directory, a new `.db` object and its matching `.json`
+   description in `todo/stage/berthy-state/`, and the saved `KEY_ID` before
+   simulating loss. The harness compared the sidecar's key ID, size and SHA-256
+   with the upload; `state-restore` checks the pair again when downloading.
+
+   If the server is **already lost**, skip the live checkpoint commands and
+   the move section. Start in `todo`, reload both projects' operator tokens
+   and `S3_KEY`/`S3_SECRET` privately as in the stage section, and use your
+   off-server checkpoint. This reads paths and metadata, never key bytes:
+
+   ```bash
+   set -euo pipefail
+   umask 077
+   TODO_DIR="$PWD/.kedgr"
+   CLI_CONFIG=${KEDGR_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/kedgr/config.json}
+   read -r -p 'Saved checkpoint directory: ' RECOVERY_DIR
+   read -r -p 'Path to the saved 0600 encryption-key file: ' KEY_FILE
+   read -r -p 'Absolute path to the released Linux kedgr binary: ' KEDGR
+   KEY_ID=$(cat "$RECOVERY_DIR/key-id")
+   SNAPSHOT_KEY=$(jq -er '.key' "$RECOVERY_DIR/state.json")
+   MAIN_DB_KEY=$(cat "$RECOVERY_DIR/main-db-key")
+   TODO_ROW=$(cat "$RECOVERY_DIR/todo-row.json")
+   TODO_ID=$(jq -er '.id | select(type == "number")' <<<"$TODO_ROW")
+   [[ "$TODO_ID" =~ ^[0-9]+$ ]] || exit 1
+   TODO_TITLE=$(jq -er '.title' <<<"$TODO_ROW")
+   API_REPO=ghcr.io/fredimachado/todo-api
+   API_REF=$(jq -er '.digest' "$RECOVERY_DIR/release.json")
+   API_DIGEST=${API_REF##*@}
+   [[ "$API_DIGEST" =~ ^sha256:[0-9a-f]{64}$ && "$API_REF" == "$API_REPO@$API_DIGEST" ]] || exit 1
+   test -r "$KEY_FILE" && test "$(stat -c %a "$KEY_FILE")" = 600 || exit 1
+   ```
+
+   Only the replacement can answer. Never try a move, a new backup or a
+   health request against the lost server, and do not read its files or
+   volumes for recovery. The checkpoint must predate the loss; you cannot
+   create it afterward.
+
+2. Provision the replacement with the same prerequisites as the move. Update
+   your operator's SSH/address records with a separate destination:
+
+   ```sshconfig
+   Host stage3
+     HostName 10.0.0.10
+     User ops
+   ```
+
+   Keep the stopped or unreachable predecessor reserved until recovery passes.
+   For a planned drill, take `10.0.0.9` offline before starting the replacement
+   agent. The harness stopped its stage2 fixture; this is not a command to
+   destroy a real server or disk. Install CA trust and pre-pull the saved pin:
+
+   ```bash
+   scp ../ops-ca/ca.crt ops@10.0.0.10:/tmp/ops-ca.crt
+   ssh ops@10.0.0.10 '
+     set -eu
+     sudo install -m 644 /tmp/ops-ca.crt /usr/local/share/ca-certificates/ops-ca.crt
+     rm -f /tmp/ops-ca.crt
+     sudo update-ca-certificates
+   '
+   S3_STATUS=$(ssh ops@10.0.0.10 'curl -sS --max-time 10 -o /dev/null -w "%{http_code}" https://10.0.0.8:9000/')
+   test "$S3_STATUS" = 403 || exit 1
+   ssh ops@10.0.0.10 sudo docker pull "$API_REF"
+   ```
+
+3. Restore state **before** setup. The script below contains no credential or
+   key values. Files are staged privately; the restore key is installed
+   root-owned, mode `600`. `S3_KEY` and `S3_SECRET` are still shell variables
+   loaded privately as in the stage section. Bash's builtin `printf` sends
+   them over SSH stdin; neither value is an SSH, sudo or Kedgr argument.
+
+   ```bash
+   umask 077
+   cat > "$RECOVERY_DIR/restore-state.sh" <<'RESTORE'
+   #!/bin/sh
+   set -eu
+   umask 077
+   IFS= read -r KEDGR_S3_ACCESS_KEY
+   IFS= read -r KEDGR_S3_SECRET_KEY
+   export KEDGR_S3_ACCESS_KEY KEDGR_S3_SECRET_KEY
+   kedgr state-restore --project todo --endpoint "https://$1:9000" \
+     --bucket todo-backups --region us-east-1 --object "$2" \
+     --out /var/lib/kedgr/environments/todo/stage/state --key-file "$3"
+   RESTORE
+   REMOTE_STAGE=$(ssh ops@10.0.0.10 'umask 077; mktemp -d /home/ops/recovery.XXXXXX')
+   scp "$KEDGR" "ops@10.0.0.10:$REMOTE_STAGE/kedgr"
+   scp "$KEY_FILE" "ops@10.0.0.10:$REMOTE_STAGE/restore.key"
+   scp "$RECOVERY_DIR/restore-state.sh" "ops@10.0.0.10:$REMOTE_STAGE/restore-state.sh"
+   ssh ops@10.0.0.10 sudo install -m 755 "$REMOTE_STAGE/kedgr" /usr/local/bin/kedgr
+   ssh ops@10.0.0.10 'sudo install -d -m 700 /var/lib/kedgr'
+   ssh ops@10.0.0.10 sudo install -o root -g root -m 600 "$REMOTE_STAGE/restore.key" /var/lib/kedgr/recovery.key
+   printf '%s\n%s\n' "$S3_KEY" "$S3_SECRET" |
+     ssh ops@10.0.0.10 sudo -n sh "$REMOTE_STAGE/restore-state.sh" 10.0.0.8 "$SNAPSHOT_KEY" /var/lib/kedgr/recovery.key
+   ssh ops@10.0.0.10 sudo rm -f /var/lib/kedgr/recovery.key "$REMOTE_STAGE/kedgr" "$REMOTE_STAGE/restore.key" "$REMOTE_STAGE/restore-state.sh"
+   ssh ops@10.0.0.10 rmdir "$REMOTE_STAGE"
+   ```
+
+   Stop on a restore failure. It must report the restored
+   `/var/lib/kedgr/environments/todo/stage/state/state.db`, the environment,
+   schema and secret names.
+   It does not print their values. Do not start a fresh empty environment to
+   work around a failed restore.
+
+4. Set up the restored state with the saved key. Keep the token report private
+   and do not display it:
+
+   ```bash
+   OLD_STAGE_TOKEN=$KEDGR_TODO_STAGE_TOKEN
+   REBUILD_REPORT=$(mktemp "$RECOVERY_DIR/setup.XXXXXX")
+   chmod 600 "$REBUILD_REPORT"
+   kedgr setup --project todo -e stage --manifest-dir "$TODO_DIR" \
+     --host ops@10.0.0.10 --listen 10.0.0.10:7710 --key-file "$KEY_FILE" \
+     --binary "$KEDGR" --no-install-docker --show-token --json > "$REBUILD_REPORT"
+   jq -e '.ok == true' "$REBUILD_REPORT" || exit 1
+   jq -e '.projects.todo.environments.stage.url == "http://10.0.0.10:7710"' "$CLI_CONFIG" || exit 1
+   if OLD_REFUSAL=$(kedgr doctor --project todo -e stage --json 2>&1); then
+     printf '%s\n' 'The old admin token unexpectedly worked; stop.' >&2
+     exit 1
+   fi
+   [[ "$OLD_REFUSAL" == *'HTTP 401: unauthorized'* ]] || exit 1
+   ```
+
+   The old token must fail authentication before you export the new token.
+   The measured refusal was `agent returned HTTP 401: unauthorized`. Then:
+
+   ```bash
+   KEDGR_TODO_STAGE_TOKEN=$(jq -er '.token' "$REBUILD_REPORT")
+   export KEDGR_TODO_STAGE_TOKEN
+   test "$KEDGR_TODO_STAGE_TOKEN" != "$OLD_STAGE_TOKEN" || exit 1
+   REBUILT_DOCTOR=$(kedgr doctor --project todo -e stage --json)
+   test "$(jq -er '.key_id' <<<"$REBUILT_DOCTOR")" = "$KEY_ID" || exit 1
+   ```
+
+   Setup gives the restored state to the `kedgr` user. In the fixture it was
+   `kedgr:kedgr 700` afterward, with the same key ID as before loss.
+
+5. Update the existing todo server entry's SSH and address values to
+   `ops@10.0.0.10` and `10.0.0.10`. Then edit the ops peer again:
+
+   ```yaml
+   peers: {todo: "http://10.0.0.10:7710"}
+   ```
+
+   Apply from ops, test the **replacement's** health URL from ops, and check
+   `peer:todo`. These checks need no reply from the lost server:
+
+   ```bash
+   (
+     cd ../ops || exit 1
+     kedgr apply --project ops -e prod --manifest-dir .kedgr --json || exit 1
+     kedgr apply --project ops -e prod --manifest-dir .kedgr --dry-run --json || exit 1
+     ssh ops@10.0.0.8 'curl -fsS --max-time 5 http://10.0.0.10:7710/healthz' || exit 1
+     kedgr checks --project ops -e prod --json |
+       jq -e 'any(.[]; .name == "peer:todo" and .state == "ok")'
+   ) || exit 1
+   ```
+
+   Require the changed peer and empty subsequent diff again. Before deploying,
+   compare all four saved release fields, including the **full** `.digest`,
+   and the sorted secret names with the checkpoint. Check that `GHCR_TOKEN`
+   is still bound to `ghcr.io` in `secret list --json`:
+
+   ```bash
+   RESTORED_RELEASE=$(kedgr history api --project todo -e stage --json |
+     jq -ce '[.[] | select(.id != null)][0] | {id,digest,tag,operation_id}')
+   test "$(jq -cS . <<<"$RESTORED_RELEASE")" = "$(jq -cS . "$RECOVERY_DIR/release.json")" || exit 1
+   RESTORED_SECRETS=$(kedgr secret list --project todo -e stage --manifest-dir "$TODO_DIR" --json)
+   test "$(jq -c '[.secrets[].name] | sort' <<<"$RESTORED_SECRETS")" = "$(cat "$RECOVERY_DIR/secret-names.json")" || exit 1
+   jq -e 'any(.secrets[]; .name == "GHCR_TOKEN" and .registry == "ghcr.io")' <<<"$RESTORED_SECRETS" || exit 1
+   ```
+
+6. Redeploy, restore the original application dump, and check Postgres **before**
+   warming Redis. Use only the validated bare digest for `--version`:
+
+   ```bash
+   kedgr deploy redis --project todo -e stage --manifest-dir "$TODO_DIR" --json
+   kedgr deploy postgres --project todo -e stage --manifest-dir "$TODO_DIR" --json
+   kedgr deploy api --project todo -e stage --manifest-dir "$TODO_DIR" --version "$API_DIGEST" --json
+   kedgr restore "$MAIN_DB_KEY" --project todo -e stage --exec postgres --service postgres -- \
+     pg_restore -U todo -d todo --clean --if-exists --no-owner --exit-on-error
+   SQL_JSON=$(kedgr exec postgres --service postgres --project todo -e stage --json -- \
+     psql -U todo -d todo -Atc "select id,title from todos where id=$TODO_ID")
+   jq -e --arg row "$TODO_ID|$TODO_TITLE" \
+     '.kind == "exec" and .state == "succeeded" and .exit_code == 0 and .output == ($row + "\n")' <<<"$SQL_JSON" || exit 1
+   kedgr warm --project todo -e stage --manifest-dir "$TODO_DIR"
+   ```
+
+   `exec --json` separates command output from operation events and metadata.
+   In the Desktop run, `.output` was exactly
+   `"1|stageWd0V2fiYxtcJRFcM\n"`, with `exit_code` zero; warm then printed
+   `cache warmed with 1 todos`. Compare your own saved row, not that fixture
+   title.
+
+7. Verify the saved row over HTTP on the replacement and both peers before
+   disposing of anything:
+
+   ```bash
+   PEEK=$(ssh ops@10.0.0.10 'sudo docker run -d --network todo-stage -p 127.0.0.1:8080:8080 alpine/socat TCP-LISTEN:8080,fork,reuseaddr TCP:api-web:8080')
+   if ! ssh ops@10.0.0.10 'curl -fsS --max-time 5 http://127.0.0.1:8080/health'; then
+     ssh ops@10.0.0.10 sudo docker rm -f "$PEEK"
+     printf '%s\n' 'Peek not ready; stop and retry this check before disposal.' >&2
+     exit 1
+   fi
+   REBUILT_ROWS=$(ssh ops@10.0.0.10 'curl -fsS --max-time 10 http://127.0.0.1:8080/api/todos')
+   ssh ops@10.0.0.10 sudo docker rm -f "$PEEK"
+   jq -e --argjson id "$TODO_ID" --arg title "$TODO_TITLE" \
+     '[.[] | select(.id == $id and .title == $title)] | length == 1' <<<"$REBUILT_ROWS" || exit 1
+   kedgr checks --project todo -e stage --json |
+     jq -e 'any(.[]; .name == "peer:ops" and .state == "ok")' || exit 1
+   (cd ../ops && kedgr checks --project ops -e prod --json) |
+     jq -e 'any(.[]; .name == "peer:todo" and .state == "ok")' || exit 1
+   ```
+
+   Require the readiness, row and peer checks to pass. Only then
+   retire the stopped predecessor using your server provider's procedure and
+   confirm it and its disks are absent from that provider's complete listing.
+   Do not run `kedgr migrate --cleanup` against an already lost host. The
+   harness removed its own stopped fixture and verified complete container
+   and volume listings; it did not delete a real server or a real lost disk.
+
+The [recovery scenario](../harness/scenarios/todo-recovery.sh) passed
+`Summary: 79 passed, 0 failed` on Docker Desktop and on a disconnected WSL
+daemon replaying its saved v1-only bundle. It proved the move, both applied
+ops peer changes, key/token handling, state and application restore, the SQL
+and cached HTTP row, and cleanup gates **on fixture servers only**. It did
+not prove provisioning, SSH/firewall configuration, registry authentication,
+or recovery of an actual lost disk on your infrastructure. Practise this
+with disposable real servers before relying on it.
+
 ## Upgrade notes
 
 `postgres` is `stateful: true`. A change that recreates its container, such as
