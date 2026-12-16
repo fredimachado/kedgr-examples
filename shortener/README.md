@@ -94,3 +94,18 @@ because it runs on the environment network. The Kedgr agent runs on the host,
 where that alias does not resolve, so it sends telemetry to the published
 private address `10.0.0.5:5080` instead. Keep port 5080 reachable only from
 your network (firewall it from the public internet).
+
+On a Raspberry Pi 4 (Cortex-A72), OpenObserve v1.2.0's linux/arm64 image
+exits with code 132 (illegal instruction); the API, Postgres and Redis run fine
+there. In a cluster of several servers, run OpenObserve on an x86_64 host and
+pin it with `placement.server`. Put that host's private address in
+`OPENOBSERVE_ADDRESS` and `telemetry.otlp_endpoint` so the Kedgr agent and your
+browser reach OTLP and the UI. Stateful apps must name their server that way in
+a multi-server cluster:
+
+```yaml
+apps:
+  openobserve:
+    placement:
+      server: web2
+```

@@ -2,6 +2,7 @@
 services:
   openobserve:
     # Newest stable multi-arch tag (linux/amd64 + linux/arm64) as of 2026-12-16.
+    # The arm64 image does not run on a Raspberry Pi 4 (see README).
     image: public.ecr.aws/zinclabs/openobserve:v1.2.0
     restart: unless-stopped
     environment:
