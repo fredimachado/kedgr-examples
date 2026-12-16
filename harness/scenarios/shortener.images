@@ -1,0 +1,6 @@
+# Images for the shortener scenario.
+build shortener/api fredimachado/shortener-api:v1 VERSION=v1
+pull postgres:17.2-alpine@sha256:7e5df973a74872482e320dcbdeb055e178d6f42de0558b083892c50cda833c96 library/postgres:17.2-alpine
+pull redis:7.4-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe library/redis:7.4-alpine
+pull public.ecr.aws/zinclabs/openobserve:v1.2.0@sha256:896361d533cac56ef346d940b1ddd6664e04d5f9606bd80b4a2e28069a33020e zinclabs/openobserve:v1.2.0
+pull alpine/socat:latest@sha256:2443f596b9f49110a2c7de7d55cf64f5398caa1943b9552ff11469afab3137ed alpine/socat:latest
