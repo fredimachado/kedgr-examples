@@ -54,8 +54,11 @@ Stop it and delete its data with
 ## Deploy it with Kedgr
 
 You need a Linux server with a fixed private address (this README uses
-`10.0.0.5`), SSH and passwordless `sudo`, and the `kedgr` v3.0.0 CLI. Edit
-`servers.web1` in `.kedgr/kedgr.dev.yml` if your address differs. From the
+`10.0.0.5`), SSH and passwordless `sudo`, and the `kedgr` v3.0.0 CLI. The
+placeholder `10.0.0.5` appears four times in `.kedgr/kedgr.dev.yml` (`ssh`,
+`address`, `OPENOBSERVE_ADDRESS`, and `telemetry.otlp_endpoint`); replace every
+one with your server's private address, for example
+`sed -i 's/10.0.0.5/YOUR.IP.HERE/g' .kedgr/kedgr.dev.yml`. From the
 `shortener` folder:
 
 ```bash
