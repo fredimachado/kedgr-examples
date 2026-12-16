@@ -1,0 +1,39 @@
+# The shortener database. Kedgr deploys this file as the Compose app "postgres".
+# It reads POSTGRES_DB and POSTGRES_USER from env.plain and POSTGRES_PASSWORD
+# from env.secret of the manifest. Kedgr writes them to the project's .env file.
+services:
+  postgres:
+    image: postgres:17.2-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # No ports are published. The API reaches the database by its alias.
+    networks:
+      shortener:
+        aliases:
+          - shortener-db
+
+volumes:
+  pgdata:
+
+# The environment network that kedgr setup created. Kedgr writes its name into
+# the Compose .env as KEDGR_NETWORK. A Compose app must join it itself.
+networks:
+  shortener:
+    external: true
+    name: ${KEDGR_NETWORK}

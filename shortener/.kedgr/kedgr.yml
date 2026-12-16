@@ -1,0 +1,107 @@
+# The shortener app: one project, four apps. Each environment gets its own network
+# (default <project>-<environment>, for example shortener-dev).
+# This is the base manifest. kedgr.dev.yml changes it per environment.
+# The apps are described in ../README.md; the manifest keys are in the Kedgr user guide.
+project: shortener
+min_version: 3.0.0
+
+# Kedgr can generate these passwords before the apps first deploy.
+# ZO_ROOT_USER_PASSWORD and OTEL_EXPORTER_OTLP_HEADERS are set by the user
+# (OpenObserve requires a strong root password; the header carries Basic auth).
+secrets:
+  POSTGRES_PASSWORD:
+    generate: {format: hex}
+  REDIS_PASSWORD:
+    generate: {format: hex}
+
+# Guided setup asks for the GitHub token that can read packages.
+registries:
+  ghcr.io:
+    username: fredimachado
+    password_secret: GHCR_TOKEN
+
+# Short names for command lines, for people at a terminal: `kedgr psql -e dev`.
+# Words typed after the name are added at the end, and each alias needs the
+# same token scope as the command it stands for. An overlay can replace one.
+aliases:
+  # Follow the API's logs. Add flags as usual: `kedgr tail -e dev --grep error`.
+  tail: logs api --role web --follow
+  # An interactive psql session in the database container (admin token).
+  psql: exec -i postgres --service postgres -- psql -U shortener -d shortener
+  # An interactive redis-cli in the cache container; it reads the password
+  # from REDISCLI_AUTH, set in deploy/redis.yml (admin token).
+  redis-cli: exec -i redis --service redis -- redis-cli
+  # Wait up to 2 minutes for the API to be healthy, for scripts after a deploy.
+  ready: wait api --healthy --timeout 2m
+
+apps:
+  # An image app: a stateless web service, run as a Swarm service named
+  # shortener-<environment>-api-web (for example shortener-dev-api-web).
+  api:
+    kind: image
+    image: ghcr.io/fredimachado/shortener-api
+    # `kedgr deploy` without an app deploys postgres, redis and openobserve first, then this app.
+    depends_on: [postgres, redis, openobserve]
+    roles:
+      web:
+        replicas: 1
+        port: 8080
+        health:
+          # The image has no curl: /app/bin/healthcheck calls http://127.0.0.1:$PORT/health.
+          test: ["CMD", "/app/bin/healthcheck"]
+          interval: 15s
+          timeout: 5s
+          start_period: 30s
+          retries: 3
+    env:
+      plain:
+        DB_HOST: shortener-db
+        DB_PORT: "5432"
+        DB_NAME: shortener
+        DB_USER: shortener
+        REDIS_HOST: shortener-redis
+        # The API is on the environment network, so it reaches OpenObserve by alias.
+        OTEL_EXPORTER_OTLP_ENDPOINT: http://shortener-openobserve:5080/api/default
+        OTEL_SERVICE_NAME: shortener-api
+      secret:
+        - POSTGRES_PASSWORD
+        - REDIS_PASSWORD
+        # Same secret the agent uses for its own OTLP headers (see kedgr.dev.yml).
+        - OTEL_EXPORTER_OTLP_HEADERS
+    deploy:
+      deploy_timeout: 120s
+      drain_timeout: 30s
+      start_attempts: 3
+      retain: 5
+
+  # A stateful Compose app: the database. Only a command that names it can recreate it.
+  postgres:
+    kind: compose
+    file: deploy/postgres.yml
+    stateful: true
+    env:
+      plain:
+        POSTGRES_DB: shortener
+        POSTGRES_USER: shortener
+      secret:
+        - POSTGRES_PASSWORD
+
+  # A Compose app that holds no data worth keeping: the cache.
+  redis:
+    kind: compose
+    file: deploy/redis.yml
+    env:
+      secret:
+        - REDIS_PASSWORD
+
+  # OpenObserve holds the app's OpenTelemetry data and the Kedgr agent's.
+  openobserve:
+    kind: compose
+    file: deploy/openobserve.yml
+    stateful: true
+    env:
+      plain:
+        ZO_ROOT_USER_EMAIL: root@example.com
+        # OPENOBSERVE_ADDRESS is set in the environment overlay (private bind address).
+      secret:
+        - ZO_ROOT_USER_PASSWORD
