@@ -98,7 +98,10 @@ func run(ctx context.Context) error {
 		Addr:              ":" + env("PORT", "8080"),
 		ReadHeaderTimeout: 5 * time.Second,
 		Handler: otelhttp.NewHandler(handler, "shortener", otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
-			return r.Method + " " + r.Pattern
+			if r.Pattern != "" {
+				return r.Pattern
+			}
+			return r.Method
 		})),
 	}
 	stopped := make(chan error, 1)
