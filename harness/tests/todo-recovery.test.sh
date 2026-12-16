@@ -50,8 +50,7 @@ test_history_latest_release_takes_the_newest_row_with_an_id() {
 }
 
 # Run the actual scenario with boundary doubles. Every destructive call is recorded.
-# shellcheck disable=SC2317,SC2034,SC2031
-# The sourced scenario uses these doubles; invalid-history subshells preserve the parent fixture.
+# shellcheck disable=SC2317,SC2034,SC2031,SC2329 # todo-recovery.sh invokes these boundary doubles; invalid-history subshells preserve the parent fixture.
 scenario_fixture() (
   PASS_COUNT=0 FAIL_COUNT=0
   export HOME="$TEST_ROOT/home"
