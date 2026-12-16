@@ -716,8 +716,9 @@ alone cannot recover the secrets.
 3. Restore state **before** setup. The script below contains no credential or
    key values. Files are staged privately; the restore key is installed
    root-owned, mode `600`. `S3_KEY` and `S3_SECRET` are still shell variables
-   loaded privately as in the stage section. Bash's builtin `printf` sends
-   them over SSH stdin; neither value is an SSH, sudo or Kedgr argument.
+   loaded privately as in the stage section. The login user receives them
+   over SSH stdin into a private file in memory-backed `/dev/shm`.
+   This keeps secrets out of sudo's stdin, which `log_input` can record.
 
    ```bash
    umask 077
@@ -725,12 +726,19 @@ alone cannot recover the secrets.
    #!/bin/sh
    set -eu
    umask 077
-   IFS= read -r KEDGR_S3_ACCESS_KEY
-   IFS= read -r KEDGR_S3_SECRET_KEY
+   key_file=$3 credentials=$4 stage=$5
+   cleanup() { rm -f -- "$credentials" "$key_file" "$stage/restore.key"; }
+   trap cleanup EXIT
+   trap 'exit 1' HUP INT TERM
+   {
+     IFS= read -r KEDGR_S3_ACCESS_KEY
+     IFS= read -r KEDGR_S3_SECRET_KEY
+   } < "$credentials"
+   rm -f -- "$credentials"
    export KEDGR_S3_ACCESS_KEY KEDGR_S3_SECRET_KEY
    kedgr state-restore --project todo --endpoint "https://$1:9000" \
      --bucket todo-backups --region us-east-1 --object "$2" \
-     --out /var/lib/kedgr/environments/todo/stage/state --key-file "$3"
+     --out /var/lib/kedgr/environments/todo/stage/state --key-file "$key_file"
    RESTORE
    REMOTE_STAGE=$(ssh ops@10.0.0.10 'umask 077; mktemp -d /home/ops/recovery.XXXXXX')
    scp "$KEDGR" "ops@10.0.0.10:$REMOTE_STAGE/kedgr"
@@ -739,16 +747,28 @@ alone cannot recover the secrets.
    ssh ops@10.0.0.10 sudo install -m 755 "$REMOTE_STAGE/kedgr" /usr/local/bin/kedgr
    ssh ops@10.0.0.10 'sudo install -d -m 700 /var/lib/kedgr'
    ssh ops@10.0.0.10 sudo install -o root -g root -m 600 "$REMOTE_STAGE/restore.key" /var/lib/kedgr/recovery.key
-   printf '%s\n%s\n' "$S3_KEY" "$S3_SECRET" |
-     ssh ops@10.0.0.10 sudo -n sh "$REMOTE_STAGE/restore-state.sh" 10.0.0.8 "$SNAPSHOT_KEY" /var/lib/kedgr/recovery.key
+   REMOTE_CREDS=$(ssh ops@10.0.0.10 'umask 077; mktemp /dev/shm/kedgr-s3.XXXXXX')
+   if ! printf '%s\n%s\n' "$S3_KEY" "$S3_SECRET" |
+     ssh ops@10.0.0.10 "umask 077; cat > '$REMOTE_CREDS'"; then
+     ssh ops@10.0.0.10 rm -f "$REMOTE_CREDS"
+     exit 1
+   fi
+   RESTORE_STATUS=0
+   ssh ops@10.0.0.10 sudo -n sh "$REMOTE_STAGE/restore-state.sh" \
+     10.0.0.8 "$SNAPSHOT_KEY" /var/lib/kedgr/recovery.key "$REMOTE_CREDS" "$REMOTE_STAGE" \
+     </dev/null || RESTORE_STATUS=$?
+   ssh ops@10.0.0.10 rm -f "$REMOTE_CREDS"
    ssh ops@10.0.0.10 sudo rm -f /var/lib/kedgr/recovery.key "$REMOTE_STAGE/kedgr" "$REMOTE_STAGE/restore.key" "$REMOTE_STAGE/restore-state.sh"
    ssh ops@10.0.0.10 rmdir "$REMOTE_STAGE"
+   test "$RESTORE_STATUS" = 0 || exit 1
    ```
 
    Stop on a restore failure. It must report the restored
    `/var/lib/kedgr/environments/todo/stage/state/state.db`, the environment,
    schema and secret names.
-   It does not print their values. Do not start a fresh empty environment to
+   The root script removes the credential file and both transient key copies
+   on success or failure; the key is copied as a private file, never through
+   sudo's input. It does not print secret values. Do not start a fresh empty environment to
    work around a failed restore.
 
 4. Set up the restored state with the saved key. Keep the token report private
@@ -851,8 +871,13 @@ alone cannot recover the secrets.
      printf '%s\n' 'Peek not ready; stop and retry this check before disposal.' >&2
      exit 1
    fi
-   REBUILT_ROWS=$(ssh ops@10.0.0.10 'curl -fsS --max-time 10 http://127.0.0.1:8080/api/todos')
+   REBUILT_RESPONSE=$(ssh ops@10.0.0.10 'curl -fsS --max-time 10 -D - http://127.0.0.1:8080/api/todos')
    ssh ops@10.0.0.10 sudo docker rm -f "$PEEK"
+   REBUILT_RESPONSE=${REBUILT_RESPONSE//$'\r'/}
+   [[ "$REBUILT_RESPONSE" == *$'\n\n'* ]] || exit 1
+   REBUILT_HEADERS=${REBUILT_RESPONSE%%$'\n\n'*}
+   REBUILT_ROWS=${REBUILT_RESPONSE#*$'\n\n'}
+   test "$(awk 'tolower($1) == "x-cache:" {print tolower($2)}' <<<"$REBUILT_HEADERS")" = hit || exit 1
    jq -e --argjson id "$TODO_ID" --arg title "$TODO_TITLE" \
      '[.[] | select(.id == $id and .title == $title)] | length == 1' <<<"$REBUILT_ROWS" || exit 1
    kedgr checks --project todo -e stage --json |
@@ -861,7 +886,9 @@ alone cannot recover the secrets.
      jq -e 'any(.[]; .name == "peer:todo" and .state == "ok")' || exit 1
    ```
 
-   Require the readiness, row and peer checks to pass. Only then
+   Require `X-Cache: hit` on that first GET after warm, the saved row and both
+   healthy peers. A cache miss fails this check; do not retry GET until it
+   looks like a hit. Only then
    retire the stopped predecessor using your server provider's procedure and
    confirm it and its disks are absent from that provider's complete listing.
    Do not run `kedgr migrate --cleanup` against an already lost host. The
