@@ -73,6 +73,11 @@ apps:
       drain_timeout: 30s
       start_attempts: 3
       retain: 5
+    hooks:
+      post_deploy:
+        - run: ["/app/bin/shortener", "import-dashboard"]
+          timeout: 2m
+          retries: 2
 
   # A stateful Compose app: the database. Only a command that names it can recreate it.
   postgres:

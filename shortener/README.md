@@ -51,6 +51,16 @@ curl -si localhost:8080/<code>   # X-Cache: miss, then hit
 Stop it and delete its data with
 `docker compose -f shortener/compose.dev.yml down -v`.
 
+## Dashboard
+
+The `Shortener` dashboard shows redirects per minute by cache hit/miss, requests
+per minute and p95 latency, recent app logs, Kedgr deploy logs, and host CPU load
+(the agent panels may be empty locally). It is created on each deploy if missing
+and never overwritten, so edits in the UI stay. Compose runs the same importer
+as a one-shot `dashboard` service. You can also import
+[`shortener-dashboard.json`](api/internal/dashboard/shortener-dashboard.json)
+by hand: **Dashboards → Import → Custom**.
+
 ## Deploy it with Kedgr
 
 You need a Linux server with a fixed private address (this README uses

@@ -57,15 +57,27 @@ services:
       REDIS_HOST: redis
       REDIS_PORT: "6379"
       REDIS_PASSWORD: dev-only-redis-password
-      OTEL_SERVICE_NAME: shortener-api
-      OTEL_EXPORTER_OTLP_ENDPOINT: http://openobserve:5080/api/default
-      OTEL_EXPORTER_OTLP_HEADERS: Authorization=Basic cm9vdEBleGFtcGxlLmNvbTpEZXYtb25seS1QYXNzdzByZCE=
-      OTEL_METRIC_EXPORT_INTERVAL: "10000"
+      <<: &otel
+        OTEL_SERVICE_NAME: shortener-api
+        OTEL_EXPORTER_OTLP_ENDPOINT: http://openobserve:5080/api/default
+        OTEL_EXPORTER_OTLP_HEADERS: Authorization=Basic cm9vdEBleGFtcGxlLmNvbTpEZXYtb25seS1QYXNzdzByZCE=
+        OTEL_METRIC_EXPORT_INTERVAL: "10000"
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
+      openobserve:
+        condition: service_started
+
+  dashboard:
+    image: shortener-api:dev
+    command: ["/app/bin/shortener", "import-dashboard"]
+    restart: "no"
+    environment: *otel
+    depends_on:
+      api:
+        condition: service_started
       openobserve:
         condition: service_started
 
