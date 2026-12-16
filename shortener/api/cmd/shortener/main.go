@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/exaring/otelpgx"
+	"github.com/fredimachado/kedgr-examples/shortener/api/internal/dashboard"
 	"github.com/fredimachado/kedgr-examples/shortener/api/internal/shortener"
 	"github.com/fredimachado/kedgr-examples/shortener/api/internal/telemetry"
 	"github.com/fredimachado/kedgr-examples/shortener/api/internal/version"
@@ -34,6 +35,13 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if len(os.Args) > 1 && os.Args[1] == "import-dashboard" {
+		if err := dashboard.Import(ctx); err != nil {
+			slog.Error("import dashboard", "error", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(ctx); err != nil {
 		slog.Error("shortener stopped", "error", err)
 		os.Exit(1)

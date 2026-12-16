@@ -1,0 +1,303 @@
+{
+  "version": 8,
+  "title": "Shortener",
+  "description": "Shortener API and Kedgr telemetry",
+  "tabs": [
+    {
+      "name": "Overview",
+      "tabId": "overview",
+      "panels": [
+        {
+          "id": "panel-1",
+          "queries": [
+            {
+              "query": "SELECT histogram(_timestamp, '1 minute') AS time, sum(CASE WHEN cache = 'hit' THEN redirects ELSE 0 END) AS hits, sum(CASE WHEN cache = 'miss' THEN redirects ELSE 0 END) AS misses FROM (SELECT _timestamp, cache, greatest(value - coalesce(lag(value) OVER (PARTITION BY __hash__, start_time ORDER BY _timestamp), 0), 0) AS redirects FROM shortener_redirects WHERE service_name = 'shortener-api') GROUP BY time ORDER BY time",
+              "customQuery": true,
+              "config": {
+                "promql_legend": ""
+              },
+              "fields": {
+                "stream_type": "metrics",
+                "x": [
+                  {
+                    "column": "time",
+                    "alias": "time",
+                    "label": "time",
+                    "type": "custom"
+                  }
+                ],
+                "z": [],
+                "stream": "shortener_redirects",
+                "y": [
+                  {
+                    "column": "hits",
+                    "alias": "hits",
+                    "label": "hits",
+                    "type": "custom"
+                  },
+                  {
+                    "column": "misses",
+                    "alias": "misses",
+                    "label": "misses",
+                    "type": "custom"
+                  }
+                ],
+                "filter": {
+                  "conditions": [],
+                  "filterType": "group",
+                  "logicalOperator": "AND"
+                }
+              }
+            }
+          ],
+          "type": "line",
+          "title": "Redirects per minute by cache",
+          "queryType": "sql",
+          "layout": {
+            "h": 8,
+            "i": 1,
+            "w": 192,
+            "y": 0,
+            "x": 0
+          },
+          "config": {
+            "show_legends": true
+          },
+          "description": "Differences of cumulative counters, grouped by minute. The first sample includes redirects since the counter started."
+        },
+        {
+          "id": "panel-2",
+          "queries": [
+            {
+              "query": "SELECT histogram(_timestamp, '1 minute') AS time, count(*) AS requests, approx_percentile_cont(duration, 0.95) / 1000 AS p95_ms FROM default WHERE service_name = 'shortener-api' AND span_kind = '2' GROUP BY time ORDER BY time",
+              "customQuery": true,
+              "config": {
+                "promql_legend": ""
+              },
+              "fields": {
+                "stream_type": "traces",
+                "x": [
+                  {
+                    "column": "time",
+                    "alias": "time",
+                    "label": "time",
+                    "type": "custom"
+                  }
+                ],
+                "z": [],
+                "stream": "default",
+                "y": [
+                  {
+                    "column": "requests",
+                    "alias": "requests",
+                    "label": "requests",
+                    "type": "custom"
+                  },
+                  {
+                    "column": "p95_ms",
+                    "alias": "p95_ms",
+                    "label": "p95_ms",
+                    "type": "custom"
+                  }
+                ],
+                "filter": {
+                  "conditions": [],
+                  "filterType": "group",
+                  "logicalOperator": "AND"
+                }
+              }
+            }
+          ],
+          "type": "line",
+          "title": "Requests per minute and p95 latency (ms)",
+          "queryType": "sql",
+          "layout": {
+            "h": 8,
+            "i": 2,
+            "w": 192,
+            "y": 8,
+            "x": 0
+          },
+          "config": {
+            "show_legends": true
+          },
+          "description": "HTTP server spans only; latency in milliseconds."
+        },
+        {
+          "id": "panel-3",
+          "queries": [
+            {
+              "query": "SELECT _timestamp, severity, body FROM default WHERE service_name = 'shortener-api' ORDER BY _timestamp DESC LIMIT 50",
+              "customQuery": true,
+              "config": {
+                "promql_legend": ""
+              },
+              "fields": {
+                "stream_type": "logs",
+                "x": [
+                  {
+                    "column": "_timestamp",
+                    "alias": "_timestamp",
+                    "label": "_timestamp",
+                    "type": "custom"
+                  }
+                ],
+                "z": [],
+                "stream": "default",
+                "y": [
+                  {
+                    "column": "severity",
+                    "alias": "severity",
+                    "label": "severity",
+                    "type": "custom"
+                  },
+                  {
+                    "column": "body",
+                    "alias": "body",
+                    "label": "body",
+                    "type": "custom"
+                  }
+                ],
+                "filter": {
+                  "conditions": [],
+                  "filterType": "group",
+                  "logicalOperator": "AND"
+                }
+              }
+            }
+          ],
+          "type": "table",
+          "title": "Recent app logs",
+          "queryType": "sql",
+          "layout": {
+            "h": 8,
+            "i": 3,
+            "w": 192,
+            "y": 16,
+            "x": 0
+          },
+          "config": {
+            "show_legends": true
+          },
+          "description": ""
+        },
+        {
+          "id": "panel-4",
+          "queries": [
+            {
+              "query": "SELECT _timestamp, kedgr_app, body, kedgr_operation_duration_ms FROM default WHERE service_name = 'kedgr-agent' AND kedgr_operation_kind = 'deploy' ORDER BY _timestamp DESC LIMIT 50",
+              "customQuery": true,
+              "config": {
+                "promql_legend": ""
+              },
+              "fields": {
+                "stream_type": "logs",
+                "x": [
+                  {
+                    "column": "_timestamp",
+                    "alias": "_timestamp",
+                    "label": "_timestamp",
+                    "type": "custom"
+                  }
+                ],
+                "z": [],
+                "stream": "default",
+                "y": [
+                  {
+                    "column": "kedgr_app",
+                    "alias": "kedgr_app",
+                    "label": "kedgr_app",
+                    "type": "custom"
+                  },
+                  {
+                    "column": "body",
+                    "alias": "body",
+                    "label": "body",
+                    "type": "custom"
+                  },
+                  {
+                    "column": "kedgr_operation_duration_ms",
+                    "alias": "kedgr_operation_duration_ms",
+                    "label": "kedgr_operation_duration_ms",
+                    "type": "custom"
+                  }
+                ],
+                "filter": {
+                  "conditions": [],
+                  "filterType": "group",
+                  "logicalOperator": "AND"
+                }
+              }
+            }
+          ],
+          "type": "table",
+          "title": "Kedgr deploys",
+          "queryType": "sql",
+          "layout": {
+            "h": 8,
+            "i": 4,
+            "w": 192,
+            "y": 24,
+            "x": 0
+          },
+          "config": {
+            "show_legends": true
+          },
+          "description": ""
+        },
+        {
+          "id": "panel-5",
+          "queries": [
+            {
+              "query": "SELECT histogram(_timestamp, '1 minute') AS time, avg(value) AS load_1m FROM system_cpu_load_average_1m GROUP BY time ORDER BY time",
+              "customQuery": true,
+              "config": {
+                "promql_legend": ""
+              },
+              "fields": {
+                "stream_type": "metrics",
+                "x": [
+                  {
+                    "column": "time",
+                    "alias": "time",
+                    "label": "time",
+                    "type": "custom"
+                  }
+                ],
+                "z": [],
+                "stream": "system_cpu_load_average_1m",
+                "y": [
+                  {
+                    "column": "load_1m",
+                    "alias": "load_1m",
+                    "label": "load_1m",
+                    "type": "custom"
+                  }
+                ],
+                "filter": {
+                  "conditions": [],
+                  "filterType": "group",
+                  "logicalOperator": "AND"
+                }
+              }
+            }
+          ],
+          "type": "line",
+          "title": "Host CPU load 1m",
+          "queryType": "sql",
+          "layout": {
+            "h": 8,
+            "i": 5,
+            "w": 192,
+            "y": 32,
+            "x": 0
+          },
+          "config": {
+            "show_legends": true
+          },
+          "description": "Kedgr agent host load; may be empty locally."
+        }
+      ]
+    }
+  ]
+}
