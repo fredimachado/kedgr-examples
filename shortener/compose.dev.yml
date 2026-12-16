@@ -1,0 +1,74 @@
+# DEV ONLY. These throwaway passwords are for local demos.
+# docker compose -f shortener/compose.dev.yml up --build
+# docker compose -f shortener/compose.dev.yml down -v
+# Kedgr deploys use shortener/.kedgr/ instead.
+name: shortener-dev
+
+services:
+  postgres:
+    image: postgres:17.2-alpine
+    environment:
+      POSTGRES_DB: shortener
+      POSTGRES_USER: shortener
+      POSTGRES_PASSWORD: dev-only-postgres-password
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--requirepass", "dev-only-redis-password", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=dev-only-redis-password redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  openobserve:
+    image: public.ecr.aws/zinclabs/openobserve:v1.2.0
+    ports:
+      - "127.0.0.1:5080:5080"
+    environment:
+      ZO_ROOT_USER_EMAIL: root@example.com
+      ZO_ROOT_USER_PASSWORD: Dev-only-Passw0rd!
+      ZO_DATA_DIR: /data
+    volumes:
+      - o2data:/data
+
+  api:
+    build:
+      context: ./api
+      args:
+        VERSION: dev
+    image: shortener-api:dev
+    ports:
+      - "${API_PORT:-8080}:8080"
+    environment:
+      PORT: "8080"
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: shortener
+      DB_USER: shortener
+      POSTGRES_PASSWORD: dev-only-postgres-password
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: dev-only-redis-password
+      OTEL_SERVICE_NAME: shortener-api
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://openobserve:5080/api/default
+      OTEL_EXPORTER_OTLP_HEADERS: Authorization=Basic cm9vdEBleGFtcGxlLmNvbTpEZXYtb25seS1QYXNzdzByZCE=
+      OTEL_METRIC_EXPORT_INTERVAL: "10000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      openobserve:
+        condition: service_started
+
+volumes:
+  pgdata:
+  o2data:
