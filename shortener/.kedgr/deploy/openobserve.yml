@@ -1,0 +1,33 @@
+# OpenObserve: logs, metrics and traces. Kedgr deploys this file as the Compose app "openobserve".
+services:
+  openobserve:
+    # Newest stable multi-arch tag (linux/amd64 + linux/arm64) as of 2026-12-16.
+    # The arm64 image does not run on a Raspberry Pi 4 (see README).
+    image: public.ecr.aws/zinclabs/openobserve:v1.2.0
+    restart: unless-stopped
+    environment:
+      ZO_DATA_DIR: /data
+      ZO_ROOT_USER_EMAIL: ${ZO_ROOT_USER_EMAIL}
+      ZO_ROOT_USER_PASSWORD: ${ZO_ROOT_USER_PASSWORD}
+    # On the server's private address only: the Kedgr agent (on the host) sends its
+    # telemetry here, and you open the UI from your network. Kedgr refuses all-interface ports.
+    ports:
+      - "${OPENOBSERVE_ADDRESS}:5080:5080"
+    volumes:
+      - data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      shortener:
+        aliases: [shortener-openobserve]
+
+volumes:
+  data:
+
+networks:
+  shortener:
+    external: true
+    name: ${KEDGR_NETWORK}

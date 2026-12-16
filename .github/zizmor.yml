@@ -9,3 +9,4 @@ rules:
       - todo-dotnet-release.yml
       - ops-release.yml
       - thumbs-release.yml
+      - shortener-release.yml
