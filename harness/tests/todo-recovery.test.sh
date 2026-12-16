@@ -131,9 +131,9 @@ scenario_fixture() (
         if [[ $(jq -r '.projects.todo.environments.stage.url' "$KEDGR_CONFIG") == *172.26.0.5* && "$KEDGR_TODO_STAGE_TOKEN" == original ]]; then printf 'agent returned HTTP 401: unauthorized' >&2; return 1; fi
         printf '{"key_id":"0123456789abcdef"}' ;;
       state-backup)
-        [[ "${FAULT:-}" != backup-run ]] || return 55
         [[ "${FAULT:-}" != backup-empty ]] || return 0
-        printf '{"status":"succeeded","key":"todo/stage/berthy-state/snapshot.db"}' ;;
+        printf '{"status":"succeeded","key":"todo/stage/berthy-state/snapshot.db"}'
+        [[ "${FAULT:-}" != backup-run ]] || return 55 ;;
       checks) printf '[{"name":"peer:ops","state":"ok"},{"name":"peer:todo","state":"ok"}]' ;;
       exec) printf '%s' '{"kind":"exec","state":"succeeded","exit_code":0,"output":"1|saved\n"}' ;;
     esac
@@ -157,9 +157,13 @@ scenario_fixture() (
     printf 'old.db\nold.json\n'
     [[ "$phase" != after ]] || printf 'snapshot.db\nsnapshot.json\n'
   }
-  backup_added() { [[ "${FAULT:-}" != pair-fail ]] || return 55; [[ "${FAULT:-}" != pair-empty ]] || return 0; printf snapshot.json; }
-  s3_get() { [[ "${FAULT:-}" != side-fail ]] || return 55; [[ "${FAULT:-}" != side-empty ]] || return 0; printf '{}'; }
-  sidecar_check() { [[ "${FAULT:-}" != side-check ]] || return 55; printf 0123456789abcdef; }
+  backup_added() { [[ "${FAULT:-}" != pair-empty ]] || return 0; printf snapshot.json; [[ "${FAULT:-}" != pair-fail ]] || return 55; }
+  s3_get() {
+    [[ "${FAULT:-}" != side-empty ]] || return 0
+    printf '{"format":"berthy-state-sqlite-2","project":"todo","environment":"stage","schema_version":31,"key_id":"0123456789abcdef","size":42,"sha256":"%064d"}' 0
+    [[ "${FAULT:-}" != side-fail ]] || return 55
+  }
+  sidecar_check() { printf 0123456789abcdef; [[ "${FAULT:-}" != side-check ]] || return 55; }
   scp() { :; }
   grep() { if [[ "$*" == */logs* ]]; then return 1; else command grep "$@"; fi; }
   d() {
@@ -244,6 +248,11 @@ test_review_failure_boundaries() {
           source-list) message='cannot list source workloads' ;;
           s3-before) message='cannot list state snapshots before backup' ;;
           s3-after) message='cannot list state snapshots after backup' ;;
+          backup-run) message='cannot capture state backup' ;;
+          backup-empty) message='state backup report is empty' ;;
+          pair-fail) message='cannot identify state backup pair' ;;
+          side-fail) message='cannot fetch state backup description' ;;
+          side-check) message='cannot validate state backup description' ;;
           secrets-before) message='cannot capture secret inventory' ;;
           secrets-after) message='cannot capture restored secret inventory' ;;
           final-containers) message='cannot list final containers' ;;
