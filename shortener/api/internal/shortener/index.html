@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>URL shortener</title>
+<style>
+  body { font: 1rem system-ui, sans-serif; max-width: 60rem; margin: 3rem auto; padding: 0 1rem; }
+  form { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; }
+  input { flex: 1; min-width: 15rem; }
+  input, button { font: inherit; padding: .6rem; }
+  table { width: 100%; border-collapse: collapse; margin-top: 2rem; }
+  th, td { text-align: left; padding: .7rem; border-bottom: 1px solid #ccc; overflow-wrap: anywhere; }
+  #message { min-height: 1.5rem; }
+</style>
+<h1>URL shortener</h1>
+<form id="form">
+  <label for="url">URL</label>
+  <input id="url" type="url" placeholder="https://example.com" required>
+  <button>Shorten</button>
+</form>
+<p id="message" role="status"></p>
+<table>
+  <thead><tr><th scope="col">Short link</th><th scope="col">Destination</th><th scope="col">Hits</th></tr></thead>
+  <tbody id="links"></tbody>
+</table>
+<script>
+  async function load() {
+    const response = await fetch('/api/links');
+    if (!response.ok) throw new Error(await response.text());
+    const rows = await response.json();
+    document.querySelector('#links').replaceChildren(...rows.map(link => {
+      const row = document.createElement('tr');
+      const short = document.createElement('a');
+      short.href = '/' + link.code;
+      short.textContent = '/' + link.code;
+      short.target = '_blank';
+      short.rel = 'noopener';
+      const cell = document.createElement('td');
+      cell.append(short);
+      row.append(cell);
+      for (const value of [link.url, link.hits]) {
+        const cell = document.createElement('td');
+        cell.textContent = value;
+        row.append(cell);
+      }
+      return row;
+    }));
+  }
+  const message = document.querySelector('#message');
+  document.querySelector('#form').addEventListener('submit', async event => {
+    event.preventDefault();
+    try {
+      const response = await fetch('/api/links', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({url: document.querySelector('#url').value})
+      });
+      if (!response.ok) throw new Error(await response.text());
+      const link = await response.json();
+      message.textContent = 'Created ' + link.short_url;
+      await load();
+    } catch (error) { message.textContent = error.message; }
+  });
+  window.addEventListener('focus', () => load().catch(error => { message.textContent = error.message; }));
+  load().catch(error => { message.textContent = error.message; });
+</script>
+</html>
