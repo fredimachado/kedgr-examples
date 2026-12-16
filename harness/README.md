@@ -75,6 +75,8 @@ deploys `todo` dev to a fixture server, and verifies HTTP `POST`/`GET /api/todos
 DOCKER_HOST=npipe:////./pipe/dockerDesktopLinuxEngine bash harness/run.sh todo-dev
 ```
 
+Run `bash harness/run.sh shortener` with the same `DOCKER_HOST` to deploy Postgres, Redis, OpenObserve and the shortener API, check redirects and caching, and print an app span and a Kedgr agent deployment log received by OpenObserve.
+
 Keep the run container for inspection:
 
 ```bash
