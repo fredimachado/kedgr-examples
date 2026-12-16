@@ -21,7 +21,7 @@ func TestNewCodeIsSixBase62Chars(t *testing.T) {
 
 func TestValidURL(t *testing.T) {
 	for _, tc := range []struct {
-		url string
+		url  string
 		want bool
 	}{
 		{"https://example.com/x", true},
