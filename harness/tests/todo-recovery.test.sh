@@ -53,6 +53,7 @@ test_history_latest_release_takes_the_newest_row_with_an_id() {
 # shellcheck disable=SC2317,SC2034,SC2031
 # The sourced scenario uses these doubles; invalid-history subshells preserve the parent fixture.
 scenario_fixture() (
+  PASS_COUNT=0 FAIL_COUNT=0
   export HOME="$TEST_ROOT/home"
   mkdir -p "$HOME" "$HOME/logs"
   # The two /src libraries are supplied by the boundary doubles below.
@@ -81,11 +82,26 @@ scenario_fixture() (
     case "$*" in
       *9000*) printf 403 ;;
       *mktemp*) printf '%s/remote' "$HOME" ;;
-      *) printf '[{"id":1,"title":"saved"}]' ;;
+      *)
+        printf 'get %s\n' "$1" >> "$CALLS"
+        local cache=hit
+        [[ "${FAULT:-}" != cache-miss || "$1" != stage3 ]] || cache=miss
+        if [[ "$*" == *'-D -'* ]]; then printf 'HTTP/1.1 200 OK\r\nX-Cache: %s\r\n\r\n' "$cache"; fi
+        printf '[{"id":1,"title":"saved"}]' ;;
     esac
   }
   server_root() {
     case "$*" in
+      *'stage1 docker ps'*) [[ "${FAULT:-}" != source-list ]] || return 55 ;;
+      *' stat '*)
+        local boundary=moved expected='kedgr:kedgr 700'
+        if [[ "$*" == *recovery.key* ]]; then boundary=key; expected='root:root 600'
+        elif [[ "$1" == stage3 ]]; then
+          if command grep -q '^setup$' "$CALLS"; then boundary=setup
+          else boundary=restored; expected='root:root 700'; fi
+        fi
+        [[ "${FAULT:-}" != "mode-$boundary" ]] || expected="${expected% *} 755"
+        printf '%s' "$expected" ;;
       *'docker pull '*) printf 'pull %s\n' "${!#}" >> "$CALLS" ;;
       *'image inspect'*) jq -cn --arg ref "$repo@$pin" '[$ref]' ;;
       *agent.json*) printf '{"environments":[{"project":"todo","environment":"stage","state_dir":"/var/lib/kedgr/environments/todo/stage/state"}]}' ;;
@@ -93,14 +109,18 @@ scenario_fixture() (
   }
   registry_has() { printf 'registry %s\n' "$*" >> "$CALLS"; }
   _todo_stage_equal() { [[ "$2" == "$3" ]] || die "$1 differs"; }
-  _todo_stage_json() { jq -e "$2" <<<"$3" >/dev/null || die "$1 invalid"; }
+  _todo_stage_json() { jq -e "$2" <<<"$3" >/dev/null || die "$1 invalid evidence: $3"; }
   _todo_stage_peer_health() { :; }
   _todo_stage_peer_ok() { :; }
   secret_binding_check() { :; }
   k() {
     if [[ "$*" == *--cleanup* ]]; then printf 'cleanup %s\n' "$*" >> "$CALLS"
     elif [[ "$1" == migrate ]]; then fixture_url 172.26.0.4
-    elif [[ "$1" == setup ]]; then fixture_url 172.26.0.5
+    elif [[ "$1" == setup ]]; then
+      printf 'setup\n' >> "$CALLS"
+      fixture_url 172.26.0.5
+      if [[ "${FAULT:-}" == setup-false ]]; then printf '{"ok":false,"token":"sentinel-setup-token"}'; return; fi
+      if [[ "${FAULT:-}" == setup-exit ]]; then printf '{"ok":true,"token":"sentinel-setup-token"}'; return 1; fi
     fi
     printf '{"ok":true}'
   }
@@ -110,20 +130,46 @@ scenario_fixture() (
       doctor)
         if [[ $(jq -r '.projects.todo.environments.stage.url' "$KEDGR_CONFIG") == *172.26.0.5* && "$KEDGR_TODO_STAGE_TOKEN" == original ]]; then printf 'agent returned HTTP 401: unauthorized' >&2; return 1; fi
         printf '{"key_id":"0123456789abcdef"}' ;;
-      state-backup) printf '{"status":"succeeded","key":"todo/stage/berthy-state/snapshot.db"}' ;;
+      state-backup)
+        [[ "${FAULT:-}" != backup-run ]] || return 55
+        [[ "${FAULT:-}" != backup-empty ]] || return 0
+        printf '{"status":"succeeded","key":"todo/stage/berthy-state/snapshot.db"}' ;;
       checks) printf '[{"name":"peer:ops","state":"ok"},{"name":"peer:todo","state":"ok"}]' ;;
       exec) printf '%s' '{"kind":"exec","state":"succeeded","exit_code":0,"output":"1|saved\n"}' ;;
     esac
   }
-  k_man() { if [[ "$4" == secret ]]; then printf '{"secrets":[{"name":"saved"}]}'; fi; }
+  k_man() {
+    if [[ "$4" == secret ]]; then
+      local phase=before
+      command grep -q '^setup$' "$CALLS" && phase=after
+      [[ "${FAULT:-}" != "secrets-$phase" ]] || return 55
+      [[ "${FAULT:-}" != secrets-empty ]] || return 0
+      printf '{"secrets":[{"name":"saved"}]}'
+    fi
+  }
   setup_token_export() { export KEDGR_TODO_STAGE_TOKEN=replacement; }
-  s3_keys() { :; }
-  backup_added() { printf snapshot.json; }
-  s3_get() { printf '{}'; }
-  sidecar_check() { printf 0123456789abcdef; }
+  s3_keys() {
+    local phase=before
+    command grep -q '^s3-list$' "$CALLS" && phase=after
+    printf 's3-list\n' >> "$CALLS"
+    [[ "${FAULT:-}" != "s3-$phase" ]] || return 55
+    [[ "${FAULT:-}" != s3-empty || "$phase" != after ]] || return 0
+    printf 'old.db\nold.json\n'
+    [[ "$phase" != after ]] || printf 'snapshot.db\nsnapshot.json\n'
+  }
+  backup_added() { [[ "${FAULT:-}" != pair-fail ]] || return 55; [[ "${FAULT:-}" != pair-empty ]] || return 0; printf snapshot.json; }
+  s3_get() { [[ "${FAULT:-}" != side-fail ]] || return 55; [[ "${FAULT:-}" != side-empty ]] || return 0; printf '{}'; }
+  sidecar_check() { [[ "${FAULT:-}" != side-check ]] || return 55; printf 0123456789abcdef; }
   scp() { :; }
   grep() { if [[ "$*" == */logs* ]]; then return 1; else command grep "$@"; fi; }
-  d() { if [[ "$1" == inspect ]]; then printf false; fi; }
+  d() {
+    case "$1" in
+      inspect) printf false ;;
+      stop) printf 'loss\n' >> "$CALLS" ;;
+      ps) [[ "${FAULT:-}" != final-containers ]] || return 55; printf 'ops1\nstage1\nstage3\nregistry\n' ;;
+      volume) [[ "${FAULT:-}" != final-volumes ]] || return 55; printf 'ops1-docker\nstage3-docker\n' ;;
+    esac
+  }
   peek_start() { printf peek; }
   peek_stop() { :; }
   deploy_compose() { printf '{"state":"succeeded"}'; }
@@ -166,6 +212,94 @@ test_recovery_requires_a_new_peer_before_cleanup() {
   expect_eq 'healthy replacement disposes only stage2' 'destroy stage2' "$(sed -n '/^destroy /p' "$CALLS")"
 }
 
+test_review_failure_boundaries() {
+  local fault rc out phase leaked completed message matched
+  export CALLS="$TEST_ROOT/calls"
+  for fault in setup-false setup-exit source-list s3-before s3-after s3-empty \
+    backup-run backup-empty pair-fail pair-empty side-fail side-empty side-check \
+    secrets-before secrets-after secrets-empty final-containers final-volumes \
+    mode-moved mode-key mode-restored mode-setup cache-miss; do
+    : > "$CALLS"; rc=0
+    FAULT=$fault scenario_fixture > "$TEST_ROOT/review-output" 2>&1 || rc=$?
+    out=$(cat "$TEST_ROOT/review-output")
+    case "$fault" in
+      setup-*)
+        expect_code "TS2-1 $fault stops" 1 "$((rc != 0))" '' || :
+        leaked=0
+        [[ "$out" != *sentinel-setup-token* ]] || leaked=1
+        expect_code "TS2-1 $fault never prints token" 0 "$leaked" '' || :
+        matched=0
+        [[ "$out" == *'rebuilt setup failed'* ]] || matched=1
+        expect_code "TS2-1 $fault uses fixed failure message" 0 "$matched" '' || :
+        ;;
+      mode-*) expect_code "TS2-4 refuses $fault" 1 "$((rc != 0))" '' || : ;;
+      cache-miss)
+        expect_code 'TS2-5 first post-warm GET must hit Redis' 1 "$((rc != 0))" '' || :
+        expect_eq 'TS2-5 only one post-warm GET' 'get stage3' "$(sed -n '/^get stage3$/p' "$CALLS")"
+        ;;
+      *)
+        expect_code "TS2-2 refuses $fault" 1 "$((rc != 0))" '' || :
+        message=''
+        case "$fault" in
+          source-list) message='cannot list source workloads' ;;
+          s3-before) message='cannot list state snapshots before backup' ;;
+          s3-after) message='cannot list state snapshots after backup' ;;
+          secrets-before) message='cannot capture secret inventory' ;;
+          secrets-after) message='cannot capture restored secret inventory' ;;
+          final-containers) message='cannot list final containers' ;;
+          final-volumes) message='cannot list final volumes' ;;
+        esac
+        if [[ -n "$message" ]]; then expect_contains "TS2-2 $fault fails at capture" "$out" "$message"; fi
+        ;;
+    esac
+    case "$fault" in
+      source-list) phase=cleanup ;;
+      s3-*|backup-*|pair-*|side-*|secrets-before|secrets-empty|mode-moved) phase=loss ;;
+      *) phase=completion ;;
+    esac
+    if [[ "$phase" == completion ]]; then
+      completed=0
+      [[ "$out" != *'Summary:'* ]] || completed=1
+      expect_code "$fault blocks completion" 0 "$completed" '' || :
+    else
+      expect_eq "$fault blocks $phase" '' "$(sed -n "/^$phase/p" "$CALLS")"
+    fi
+  done
+}
+
+test_readme_restore_keeps_credentials_off_sudo_input() {
+  if [[ ! -d /dev/shm || ! -w /dev/shm ]]; then
+    printf 'SKIP TS2-3 memory-backed credential fixture needs /dev/shm\n'
+    return
+  fi
+  local ram stage script rc=0
+  ram=$(mktemp -d /dev/shm/kx-restore.XXXXXX)
+  stage="$TEST_ROOT/doc-stage"
+  script="$TEST_ROOT/restore-state.sh"
+  mkdir -p "$stage/bin"
+  sed -n '/^   #!\/bin\/sh$/,/^   RESTORE$/p' "$HARNESS_DIR/../todo/README.md" | sed '$d;s/^   //' > "$script"
+  printf '%s\n%s\n' fixture-access fixture-secret > "$ram/credentials"
+  chmod 600 "$ram/credentials"
+  : > "$stage/root.key"; : > "$stage/restore.key"
+  cat > "$stage/bin/kedgr" <<'MOCK'
+#!/bin/sh
+test "$KEDGR_S3_ACCESS_KEY" = fixture-access || exit 84
+test "$KEDGR_S3_SECRET_KEY" = fixture-secret || exit 84
+exit 42
+MOCK
+  chmod +x "$stage/bin/kedgr"
+  # No credentials are available on privileged stdin; only the private file carries them.
+  PATH="$stage/bin:$PATH" sh "$script" 10.0.0.8 snapshot.db "$stage/root.key" "$ram/credentials" "$stage" \
+    </dev/null > "$TEST_ROOT/restore-output" 2>&1 || rc=$?
+  expect_code 'TS2-3 restore reads file with empty sudo stdin and propagates failure' 42 "$rc" '' || :
+  expect_eq 'TS2-3 failure removes credential file' absent "$(if [[ -e "$ram/credentials" ]]; then printf present; else printf absent; fi)"
+  expect_eq 'TS2-3 failure removes transient root key' absent "$(if [[ -e "$stage/root.key" ]]; then printf present; else printf absent; fi)"
+  expect_eq 'TS2-3 failure removes staged key' absent "$(if [[ -e "$stage/restore.key" ]]; then printf present; else printf absent; fi)"
+  rm -rf -- "$ram"
+}
+
 test_history_latest_release_takes_the_newest_row_with_an_id
 test_recovery_requires_a_new_peer_before_cleanup
+test_review_failure_boundaries
+test_readme_restore_keeps_credentials_off_sudo_input
 finish
