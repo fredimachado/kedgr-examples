@@ -11,6 +11,7 @@ Docker image.
 | [`thumbs/`](thumbs/README.md) | A thumbnail service on a two-server cluster: one Go image with `web`, `worker`, and `files` roles plus Redis. Covers node labels and placement, draining a server during a release, S3 volume backups and restores, and optional Cloudflare ingress. |
 | [`adopt/`](adopt/README.md) | Taking over an existing deployment: a `docker stack` service running `todo-api` and a Docker Compose project running Postgres and Redis, adopted into Kedgr without recreating containers, services or volumes. |
 | [`ops/`](ops/README.md) | Supporting services on a dedicated server: a self-hosted S3 store over TLS (`versitygw`), an in-memory Go alert receiver, and an OpenTelemetry Collector with detailed debug logging. |
+| [`shortener/`](shortener/README.md) | A URL shortener: a Go API with Postgres, Redis and OpenObserve. Shows app OpenTelemetry and the Kedgr agent's own telemetry in one place. |
 
 ## Servers and firewall
 
@@ -22,6 +23,7 @@ two servers needs, written as an inventory for
 ## How the repository is built and released
 
 - `thumbs.yml` verifies thumbs and `thumbs-release.yml` publishes `ghcr.io/fredimachado/thumbs:v1.0.N` with a `thumbs-v1.0.N` release; workers finish the job in hand on SIGTERM, while a killed worker can leave that job queued.
+- `shortener.yml` verifies shortener and `shortener-release.yml` publishes `ghcr.io/fredimachado/shortener-api:v1.0.N` with a `shortener-v1.0.N` release.
 - `.github/workflows/ci.yml` runs on every push and pull request: `gofmt`,
   `go vet`, the tests (with Postgres 17 and Redis 7 as services), a Docker
   build for `linux/amd64` and `linux/arm64`, and a check of the Compose files.
