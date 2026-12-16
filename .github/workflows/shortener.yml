@@ -1,0 +1,51 @@
+name: shortener
+on:
+  push:
+    paths:
+      - 'shortener/**'
+      - '.github/workflows/shortener.yml'
+  pull_request:
+    paths:
+      - 'shortener/**'
+      - '.github/workflows/shortener.yml'
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+concurrency:
+  group: shortener-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: shortener/api/go.mod
+          cache-dependency-path: shortener/api/go.sum
+      - name: Check formatting, vet and tests
+        working-directory: shortener/api
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test ./...
+      - name: Build the API image
+        run: docker build --build-arg VERSION=ci --build-arg COMMIT="$GITHUB_SHA" -t shortener-api:ci shortener/api
+      - name: Validate Compose
+        env:
+          KEDGR_NETWORK: shortener-ci
+          OPENOBSERVE_ADDRESS: 127.0.0.1
+          ZO_ROOT_USER_EMAIL: root@example.com
+          ZO_ROOT_USER_PASSWORD: ci-only-Passw0rd!
+          POSTGRES_DB: shortener
+          POSTGRES_USER: shortener
+          POSTGRES_PASSWORD: ci-only
+          REDIS_PASSWORD: ci-only
+        run: |
+          docker compose -f shortener/compose.dev.yml config --quiet
+          docker compose -f shortener/.kedgr/deploy/postgres.yml config --quiet
+          docker compose -f shortener/.kedgr/deploy/redis.yml config --quiet
+          docker compose -f shortener/.kedgr/deploy/openobserve.yml config --quiet

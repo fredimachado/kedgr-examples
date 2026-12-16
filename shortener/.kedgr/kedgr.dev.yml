@@ -1,0 +1,19 @@
+# The dev environment: one server, OpenObserve on its private address.
+# Replace web1 with your own server.
+servers:
+  web1:
+    ssh: ops@10.0.0.5
+    address: 10.0.0.5
+
+apps:
+  openobserve:
+    env:
+      plain:
+        # Bind the UI and OTLP HTTP port to the server's private address only.
+        OPENOBSERVE_ADDRESS: 10.0.0.5
+
+# The agent runs on the host, where Docker aliases do not resolve, so it uses
+# the published private address. The API uses the shortener-openobserve alias.
+telemetry:
+  otlp_endpoint: http://10.0.0.5:5080/api/default
+  headers_secret: OTEL_EXPORTER_OTLP_HEADERS
