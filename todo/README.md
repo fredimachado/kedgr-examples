@@ -721,7 +721,28 @@ alone cannot recover the secrets.
    This keeps secrets out of sudo's stdin, which `log_input` can record.
 
    ```bash
+   (
+   set -euo pipefail
    umask 077
+   REMOTE_STAGE='' REMOTE_CREDS_DIR='' REMOTE_CREDS=''
+   cleanup_transfer() {
+     status=$?
+     trap - EXIT HUP INT TERM
+     if [[ -n "$REMOTE_CREDS" ]]; then
+       ssh ops@10.0.0.10 rm -f "$REMOTE_CREDS" </dev/null || status=1
+     fi
+     if [[ -n "$REMOTE_CREDS_DIR" ]]; then
+       ssh ops@10.0.0.10 rmdir "$REMOTE_CREDS_DIR" </dev/null || status=1
+     fi
+     if [[ -n "$REMOTE_STAGE" ]]; then
+       ssh ops@10.0.0.10 sudo -n rm -f /var/lib/kedgr/recovery.key \
+         "$REMOTE_STAGE/kedgr" "$REMOTE_STAGE/restore.key" "$REMOTE_STAGE/restore-state.sh" </dev/null || status=1
+       ssh ops@10.0.0.10 rmdir "$REMOTE_STAGE" </dev/null || status=1
+     fi
+     exit "$status"
+   }
+   trap cleanup_transfer EXIT
+   trap 'exit 1' HUP INT TERM
    cat > "$RECOVERY_DIR/restore-state.sh" <<'RESTORE'
    #!/bin/sh
    set -eu
@@ -747,28 +768,25 @@ alone cannot recover the secrets.
    ssh ops@10.0.0.10 sudo install -m 755 "$REMOTE_STAGE/kedgr" /usr/local/bin/kedgr
    ssh ops@10.0.0.10 'sudo install -d -m 700 /var/lib/kedgr'
    ssh ops@10.0.0.10 sudo install -o root -g root -m 600 "$REMOTE_STAGE/restore.key" /var/lib/kedgr/recovery.key
-   REMOTE_CREDS=$(ssh ops@10.0.0.10 'umask 077; mktemp /dev/shm/kedgr-s3.XXXXXX')
-   if ! printf '%s\n%s\n' "$S3_KEY" "$S3_SECRET" |
-     ssh ops@10.0.0.10 "umask 077; cat > '$REMOTE_CREDS'"; then
-     ssh ops@10.0.0.10 rm -f "$REMOTE_CREDS"
-     exit 1
-   fi
-   RESTORE_STATUS=0
+   REMOTE_CREDS_DIR=$(ssh ops@10.0.0.10 'umask 077; mktemp -d /dev/shm/kedgr-s3.XXXXXX')
+   REMOTE_CREDS="$REMOTE_CREDS_DIR/credentials"
+   ssh ops@10.0.0.10 "umask 077; cat /dev/null > '$REMOTE_CREDS'"
+   printf '%s\n%s\n' "$S3_KEY" "$S3_SECRET" |
+     ssh ops@10.0.0.10 "umask 077; cat > '$REMOTE_CREDS'"
    ssh ops@10.0.0.10 sudo -n sh "$REMOTE_STAGE/restore-state.sh" \
      10.0.0.8 "$SNAPSHOT_KEY" /var/lib/kedgr/recovery.key "$REMOTE_CREDS" "$REMOTE_STAGE" \
-     </dev/null || RESTORE_STATUS=$?
-   ssh ops@10.0.0.10 rm -f "$REMOTE_CREDS"
-   ssh ops@10.0.0.10 sudo rm -f /var/lib/kedgr/recovery.key "$REMOTE_STAGE/kedgr" "$REMOTE_STAGE/restore.key" "$REMOTE_STAGE/restore-state.sh"
-   ssh ops@10.0.0.10 rmdir "$REMOTE_STAGE"
-   test "$RESTORE_STATUS" = 0 || exit 1
+     </dev/null
+   )
    ```
 
    Stop on a restore failure. It must report the restored
    `/var/lib/kedgr/environments/todo/stage/state/state.db`, the environment,
    schema and secret names.
-   The root script removes the credential file and both transient key copies
-   on success or failure; the key is copied as a private file, never through
-   sudo's input. It does not print secret values. Do not start a fresh empty environment to
+   Cleanup is armed before the first key copy. The outer trap also removes
+   both key copies and the credential file if creation or upload fails before
+   the root script starts. The root script cleans up on restore success or
+   failure too. The key is copied as a private file, never through sudo's
+   input. No secret values are printed. Do not start a fresh empty environment to
    work around a failed restore.
 
 4. Set up the restored state with the saved key. Keep the token report private
@@ -896,8 +914,9 @@ alone cannot recover the secrets.
    and volume listings; it did not delete a real server or a real lost disk.
 
 The [recovery scenario](../harness/scenarios/todo-recovery.sh) passed
-`Summary: 79 passed, 0 failed` on Docker Desktop and on a disconnected WSL
-daemon replaying its saved v1-only bundle. It proved the move, both applied
+`Summary: 82 passed, 0 failed` on Docker Desktop and on a disconnected WSL
+daemon replaying its saved v1-only bundle. Both measured runs include
+`HTTP stage3 X-Cache: hit` on the first GET after warm. They proved the move, both applied
 ops peer changes, key/token handling, state and application restore, the SQL
 and cached HTTP row, and cleanup gates **on fixture servers only**. It did
 not prove provisioning, SSH/firewall configuration, registry authentication,
